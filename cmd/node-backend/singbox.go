@@ -154,9 +154,12 @@ func singboxTLS(domain, crt, key string, alpn []string) map[string]any {
 //   - two enabled sing-box inbounds on the same UDP port is an error
 //     (the panel already guards UDP 443; the agent is the last line),
 //     same for the same TCP port.
-//   - upstream SOCKS5 (agent 0.1.10): when doc.Upstream is set, a
-//     "upstream" socks outbound is added and route.final points at
-//     it; without it the outbounds stay direct + block and
+//   - upstream SOCKS5 (agent 0.1.10, per-inbound since 0.1.12):
+//     when doc.Upstream is set, a "upstream" socks outbound is
+//     added; flagged inbounds get a route rule to it and route.final
+//     stays "direct", while an old panel that never sends the flag
+//     falls back to route.final = "upstream" (whole node via proxy).
+//     Without an upstream the outbounds stay direct + block and
 //     route.final stays "direct", byte-identical to before. The
 //     socks outbound sends the target domain to the proxy (ATYP
 //     0x03) instead of resolving it locally — verified live against
@@ -277,8 +280,23 @@ func renderSingboxConfig(doc *nodeConfig, certsDir string) (configJSON []byte, s
 	}
 	route := map[string]any{"final": "direct"}
 	if doc.Upstream != nil {
-		outbounds = append(outbounds, renderSingboxUpstreamOutbound(doc.Upstream))
-		route["final"] = "upstream"
+		// v1.4.48 / agent 0.1.12: per-inbound upstream. Flagged
+		// inbounds get a route rule to the proxy; final stays
+		// "direct" for the rest. Old panel (flags never sent): final
+		// points at upstream, the 0.1.10/0.1.11 behaviour.
+		renderedTags := make([]string, 0, len(inbounds))
+		for _, ib := range inbounds {
+			renderedTags = append(renderedTags, ib.Tag)
+		}
+		tags, fallback := upstreamTagsForRendered(doc, renderedTags)
+		if len(tags) > 0 || fallback {
+			outbounds = append(outbounds, renderSingboxUpstreamOutbound(doc.Upstream))
+			if len(tags) > 0 {
+				route["rules"] = []any{map[string]any{"inbound": tags, "outbound": "upstream"}}
+			} else {
+				route["final"] = "upstream"
+			}
+		}
 	}
 
 	cfg := singboxConfig{

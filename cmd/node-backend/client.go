@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 )
@@ -37,6 +38,12 @@ type configInbound struct {
 	SSPassword         string `json:"ss_password"`
 	SocksUsername      string `json:"socks_username"`
 	SocksPassword      string `json:"socks_password"`
+	// Upstream walks the node upstream SOCKS5 proxy (agent 0.1.12,
+	// panel 1.4.48): true = this inbound's egress goes through the
+	// proxy, false = direct. nil = the panel never sent the field
+	// (old panel) — the renderers fall back to whole-node upstream
+	// (the 0.1.10/0.1.11 behaviour).
+	Upstream *bool `json:"upstream,omitempty"`
 	Enabled            bool   `json:"enabled"`
 }
 
@@ -93,6 +100,42 @@ func (u *configUpstream) validate() error {
 		return fmt.Errorf("upstream username and password must be both set or both empty")
 	}
 	return nil
+}
+
+// upstreamTagsForRendered splits one core's rendered inbound tags
+// into the per-inbound upstream decision (agent 0.1.12). tags are the
+// rendered tags whose Upstream flag is true; hasUnflagged is true
+// when a rendered, enabled inbound never got a flag (nil) — an old
+// panel that does not send the field. Only tags this core actually
+// rendered count: a tag the core skipped (wrong protocol, missing
+// cert, disabled) never reaches the rules, so it must not force the
+// other core's fallback either. Callers: tags non-empty = route only
+// those tags via upstream; tags empty + hasUnflagged = old panel,
+// whole node via upstream (0.1.10/0.1.11); both empty = all direct.
+func upstreamTagsForRendered(doc *nodeConfig, renderedTags []string) (tags []string, hasUnflagged bool) {
+	byTag := map[string]*bool{}
+	for i := range doc.Inbounds {
+		in := &doc.Inbounds[i]
+		if !in.Enabled {
+			continue
+		}
+		byTag[in.InboundTag] = in.Upstream
+	}
+	for _, tag := range renderedTags {
+		flag, ok := byTag[tag]
+		if !ok {
+			continue
+		}
+		if flag == nil {
+			hasUnflagged = true
+			continue
+		}
+		if *flag {
+			tags = append(tags, tag)
+		}
+	}
+	sort.Strings(tags)
+	return tags, hasUnflagged
 }
 
 // nodeConfig is the body of GET /api/v1/node/config. Certs arrive

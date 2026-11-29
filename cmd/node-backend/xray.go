@@ -176,10 +176,25 @@ func renderXrayConfig(doc *nodeConfig, apiPort int, certsDir string) (configJSON
 		map[string]any{"type": "field", "inboundTag": []string{"api"}, "outboundTag": "api"},
 	}
 	if doc.Upstream != nil {
-		outbounds = append(outbounds, renderUpstreamOutbound(doc.Upstream))
-		// Catch-all last: rules are first-match, so the api rule
-		// above still wins for the API door.
-		rules = append(rules, map[string]any{"type": "field", "network": "tcp,udp", "outboundTag": "upstream"})
+		// v1.4.48 / agent 0.1.12: per-inbound upstream. Only the
+		// inbounds whose flag is on go through the proxy; the rest
+		// keep the direct outbound (the default first outbound when
+		// no rule matches). The api rule above still wins for the
+		// API door (rules are first-match). Old panel (flags never
+		// sent): the catch-all keeps the 0.1.10/0.1.11 behaviour.
+		renderedTags := make([]string, 0, len(inbounds))
+		for _, ib := range inbounds {
+			renderedTags = append(renderedTags, ib.Tag)
+		}
+		tags, fallback := upstreamTagsForRendered(doc, renderedTags)
+		if len(tags) > 0 || fallback {
+			outbounds = append(outbounds, renderUpstreamOutbound(doc.Upstream))
+			if len(tags) > 0 {
+				rules = append(rules, map[string]any{"type": "field", "inboundTag": tags, "network": "tcp,udp", "outboundTag": "upstream"})
+			} else {
+				rules = append(rules, map[string]any{"type": "field", "network": "tcp,udp", "outboundTag": "upstream"})
+			}
+		}
 	}
 	routing := map[string]any{"rules": rules}
 
