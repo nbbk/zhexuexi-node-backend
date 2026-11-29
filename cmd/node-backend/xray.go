@@ -91,13 +91,16 @@ type xrayConfig struct {
 //     (the panel already guards this; the agent is the last line).
 //     The check covers the slice 6 inbounds too: SS and SOCKS5 listen
 //     on TCP as well as UDP, so they share the usedTCPPorts map.
-//   - upstream SOCKS5 (agent 0.1.10): when doc.Upstream is set, all
-//     egress goes through a "upstream" socks outbound, selected by a
-//     catch-all routing rule (network tcp,udp) appended after the api
-//     rule; without it the outbounds stay freedom/direct +
-//     blackhole/block and the routing stays one rule, byte-identical
-//     to before. There is NO routing.final in Xray: Xray 26.11.9
-//     silently ignores an unknown "final" key (verified live —
+//   - upstream SOCKS5 (agent 0.1.10, per-inbound since 0.1.12,
+//     one upstream per inbound since 0.1.13): when doc.Upstream
+//     is set, follow inbounds route to a "upstream" socks outbound;
+//     a custom inbound routes to its own "upstream-<tag>" socks
+//     outbound (same address/port/username/password shared across
+//     inbounds, tagged after the first one); direct inbounds stay
+//     on freedom/direct. An old panel that never sends the mode
+//     falls back to the catch-all rule (whole node via proxy).
+//     Routing is by inboundTag rules; there is NO routing.final in
+//     Xray: Xray 26.11.9 silently ignores an unknown "final" key (verified live —
 //     traffic went to direct, the first outbound — while `xray run
 //     -test` still passed), and a rule with no matcher fields is
 //     rejected ("no effective fields"), so the network matcher is
@@ -175,25 +178,42 @@ func renderXrayConfig(doc *nodeConfig, apiPort int, certsDir string) (configJSON
 	rules := []any{
 		map[string]any{"type": "field", "inboundTag": []string{"api"}, "outboundTag": "api"},
 	}
-	if doc.Upstream != nil {
-		// v1.4.48 / agent 0.1.12: per-inbound upstream. Only the
-		// inbounds whose flag is on go through the proxy; the rest
-		// keep the direct outbound (the default first outbound when
-		// no rule matches). The api rule above still wins for the
-		// API door (rules are first-match). Old panel (flags never
-		// sent): the catch-all keeps the 0.1.10/0.1.11 behaviour.
+	{
+		// v1.4.51 / agent 0.1.13: one upstream per inbound. Follow
+		// inbounds go through the node-level "upstream" outbound,
+		// custom inbounds through their own "upstream-<tag>"
+		// outbound, direct inbounds stay on the default first
+		// outbound. The api rule above still wins for the API door
+		// (rules are first-match). Old panel (mode never sent):
+		// the catch-all keeps the 0.1.10/0.1.11 behaviour. With no
+		// upstream anywhere the plan is empty and the config is
+		// byte-identical to before.
 		renderedTags := make([]string, 0, len(inbounds))
 		for _, ib := range inbounds {
 			renderedTags = append(renderedTags, ib.Tag)
 		}
-		tags, fallback := upstreamTagsForRendered(doc, renderedTags)
-		if len(tags) > 0 || fallback {
-			outbounds = append(outbounds, renderUpstreamOutbound(doc.Upstream))
-			if len(tags) > 0 {
-				rules = append(rules, map[string]any{"type": "field", "inboundTag": tags, "network": "tcp,udp", "outboundTag": "upstream"})
-			} else {
-				rules = append(rules, map[string]any{"type": "field", "network": "tcp,udp", "outboundTag": "upstream"})
+		upRules, upOutbounds, upFallback, err := upstreamOutboundsForRendered(doc, renderedTags)
+		if err != nil {
+			return nil, "", nil, nil, fmt.Errorf("upstream: %w", err)
+		}
+		upTags := make([]string, 0, len(upOutbounds))
+		for tag := range upOutbounds {
+			upTags = append(upTags, tag)
+		}
+		sort.Strings(upTags)
+		for _, tag := range upTags {
+			outbounds = append(outbounds, renderUpstreamOutboundTag(upOutbounds[tag], tag))
+		}
+		for _, tag := range upTags {
+			tags, ok := upRules[tag]
+			if !ok {
+				continue
 			}
+			sort.Strings(tags)
+			rules = append(rules, map[string]any{"type": "field", "inboundTag": tags, "network": "tcp,udp", "outboundTag": tag})
+		}
+		if upFallback {
+			rules = append(rules, map[string]any{"type": "field", "network": "tcp,udp", "outboundTag": "upstream"})
 		}
 	}
 	routing := map[string]any{"rules": rules}
@@ -227,16 +247,24 @@ func renderXrayConfig(doc *nodeConfig, apiPort int, certsDir string) (configJSON
 // (agent 0.1.10). The shape is Xray 26.11.9's socks outbound:
 // servers[].address/port, with users omitted when there is no
 // authentication (an empty users list would fail validation).
-// Routing to it is a catch-all rule, not routing.final — Xray has no
+// Routing to it is an inboundTag rule (or the catch-all for the
+// old-panel fallback), not routing.final — Xray has no
 // such field (see renderXrayConfig).
 func renderUpstreamOutbound(u *configUpstream) map[string]any {
+	return renderUpstreamOutboundTag(u, "upstream")
+}
+
+// renderUpstreamOutboundTag is renderUpstreamOutbound with an
+// explicit tag (agent 0.1.13): custom inbounds get
+// "upstream-<first-tag>" outbounds.
+func renderUpstreamOutboundTag(u *configUpstream, tag string) map[string]any {
 	server := map[string]any{"address": u.Host, "port": u.Port}
 	if u.Username != "" {
 		server["users"] = []any{map[string]any{"user": u.Username, "pass": u.Password}}
 	}
 	return map[string]any{
 		"protocol": "socks",
-		"tag":      "upstream",
+		"tag":      tag,
 		"settings": map[string]any{"servers": []any{server}},
 	}
 }

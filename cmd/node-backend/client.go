@@ -44,7 +44,18 @@ type configInbound struct {
 	// (old panel) — the renderers fall back to whole-node upstream
 	// (the 0.1.10/0.1.11 behaviour).
 	Upstream *bool `json:"upstream,omitempty"`
-	Enabled            bool   `json:"enabled"`
+	// UpstreamMode is the per-inbound upstream mode (agent 0.1.13,
+	// panel 1.4.51): "follow" = walk the node-level upstream,
+	// "custom" = this inbound's own upstream (UpstreamHost/Port/
+	// Username/Password), "direct" = never via a proxy. "" (old
+	// panel / old data) = fall back to the legacy Upstream bool
+	// above; an unknown value is treated the same way.
+	UpstreamMode     string `json:"upstream_mode,omitempty"`
+	UpstreamHost     string `json:"upstream_host,omitempty"`
+	UpstreamPort     int    `json:"upstream_port,omitempty"`
+	UpstreamUsername string `json:"upstream_username,omitempty"`
+	UpstreamPassword string `json:"upstream_password,omitempty"`
+	Enabled          bool   `json:"enabled"`
 }
 
 // configUser is one user from GET /api/v1/node/config. VLESSUUID is
@@ -136,6 +147,87 @@ func upstreamTagsForRendered(doc *nodeConfig, renderedTags []string) (tags []str
 	}
 	sort.Strings(tags)
 	return tags, hasUnflagged
+}
+
+// upstreamOutboundsForRendered resolves the egress of every
+// rendered inbound tag (agent 0.1.13, panel 1.4.51) and returns the
+// outbound plan: rules maps outbound tag -> rendered inbound tags
+// routed to it, outbounds maps outbound tag -> proxy config,
+// fallback is true when an old panel sent no mode at all and the
+// node has an upstream (whole node via the node-level proxy, the
+// 0.1.10/0.1.11 behaviour). Custom proxies with the same
+// address/port/username/password share one outbound, tagged after
+// the first inbound (sorted) in the group, e.g. "upstream-hy2-443".
+// The node-level proxy keeps the single "upstream" outbound for
+// follow inbounds. A custom proxy that fails validation is a render
+// error (fail closed: never render a half-configured outbound —
+// same as a bad node-level upstream). Only rendered tags are
+// resolved: a tag this core skipped never reaches the rules.
+func upstreamOutboundsForRendered(doc *nodeConfig, renderedTags []string) (rules map[string][]string, outbounds map[string]*configUpstream, fallback bool, err error) {
+	rules = map[string][]string{}
+	outbounds = map[string]*configUpstream{}
+	byTag := map[string]*configInbound{}
+	for i := range doc.Inbounds {
+		in := &doc.Inbounds[i]
+		if !in.Enabled {
+			continue
+		}
+		byTag[in.InboundTag] = in
+	}
+	legacySeen := false
+	// customGroups keyed by host/port/username/password, values are
+	// the sorted inbound tags sharing that proxy.
+	customGroups := map[string][]string{}
+	customProxy := map[string]*configUpstream{}
+	for _, tag := range renderedTags {
+		in, ok := byTag[tag]
+		if !ok {
+			continue
+		}
+		switch in.UpstreamMode {
+		case "follow":
+			if doc.Upstream != nil {
+				rules["upstream"] = append(rules["upstream"], tag)
+				outbounds["upstream"] = doc.Upstream
+			}
+		case "custom":
+			u := &configUpstream{
+				Host:     in.UpstreamHost,
+				Port:     in.UpstreamPort,
+				Username: in.UpstreamUsername,
+				Password: in.UpstreamPassword,
+			}
+			if verr := u.validate(); verr != nil {
+				return nil, nil, false, fmt.Errorf("inbound %s upstream: %w", tag, verr)
+			}
+			key := strings.Join([]string{u.Host, fmt.Sprint(u.Port), u.Username, u.Password}, "\x00")
+			customGroups[key] = append(customGroups[key], tag)
+			customProxy[key] = u
+		case "direct":
+			// Direct: no rule, no outbound.
+		default:
+			// "" or unknown: legacy bool flag (0.1.12).
+			if in.Upstream == nil {
+				legacySeen = true
+				continue
+			}
+			if *in.Upstream && doc.Upstream != nil {
+				rules["upstream"] = append(rules["upstream"], tag)
+				outbounds["upstream"] = doc.Upstream
+			}
+		}
+	}
+	for key, tags := range customGroups {
+		sort.Strings(tags)
+		outTag := "upstream-" + tags[0]
+		rules[outTag] = tags
+		outbounds[outTag] = customProxy[key]
+	}
+	if len(rules) == 0 && legacySeen && doc.Upstream != nil {
+		fallback = true
+		outbounds["upstream"] = doc.Upstream
+	}
+	return rules, outbounds, fallback, nil
 }
 
 // nodeConfig is the body of GET /api/v1/node/config. Certs arrive

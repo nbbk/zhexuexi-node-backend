@@ -154,13 +154,17 @@ func singboxTLS(domain, crt, key string, alpn []string) map[string]any {
 //   - two enabled sing-box inbounds on the same UDP port is an error
 //     (the panel already guards UDP 443; the agent is the last line),
 //     same for the same TCP port.
-//   - upstream SOCKS5 (agent 0.1.10, per-inbound since 0.1.12):
-//     when doc.Upstream is set, a "upstream" socks outbound is
-//     added; flagged inbounds get a route rule to it and route.final
-//     stays "direct", while an old panel that never sends the flag
-//     falls back to route.final = "upstream" (whole node via proxy).
-//     Without an upstream the outbounds stay direct + block and
-//     route.final stays "direct", byte-identical to before. The
+//   - upstream SOCKS5 (agent 0.1.10, per-inbound since 0.1.12,
+//     one upstream per inbound since 0.1.13):
+//     when doc.Upstream is set, follow inbounds get a route rule
+//     to the "upstream" socks outbound; a custom inbound gets a
+//     rule to its own "upstream-<tag>" socks outbound (same
+//     address/port/username/password shared across inbounds);
+//     direct inbounds stay on route.final = "direct". An old panel
+//     that never sends the mode falls back to route.final =
+//     "upstream" (whole node via proxy). Without an upstream the
+//     outbounds stay direct + block and route.final stays "direct",
+//     byte-identical to before. The
 //     socks outbound sends the target domain to the proxy (ATYP
 //     0x03) instead of resolving it locally — verified live against
 //     sing-box 1.14.4, see agent-020-changes.md. UDP goes through
@@ -279,23 +283,45 @@ func renderSingboxConfig(doc *nodeConfig, certsDir string) (configJSON []byte, s
 		map[string]any{"type": "block", "tag": "block"},
 	}
 	route := map[string]any{"final": "direct"}
-	if doc.Upstream != nil {
-		// v1.4.48 / agent 0.1.12: per-inbound upstream. Flagged
-		// inbounds get a route rule to the proxy; final stays
-		// "direct" for the rest. Old panel (flags never sent): final
-		// points at upstream, the 0.1.10/0.1.11 behaviour.
+	{
+		// v1.4.51 / agent 0.1.13: one upstream per inbound. Follow
+		// inbounds get a route rule to the node-level "upstream"
+		// outbound, custom inbounds a rule to their own
+		// "upstream-<tag>" outbound, final stays "direct" for the
+		// rest. Old panel (mode never sent): final points at
+		// upstream, the 0.1.10/0.1.11 behaviour. With no upstream
+		// anywhere the plan is empty and the config is
+		// byte-identical to before.
 		renderedTags := make([]string, 0, len(inbounds))
 		for _, ib := range inbounds {
 			renderedTags = append(renderedTags, ib.Tag)
 		}
-		tags, fallback := upstreamTagsForRendered(doc, renderedTags)
-		if len(tags) > 0 || fallback {
-			outbounds = append(outbounds, renderSingboxUpstreamOutbound(doc.Upstream))
-			if len(tags) > 0 {
-				route["rules"] = []any{map[string]any{"inbound": tags, "outbound": "upstream"}}
-			} else {
-				route["final"] = "upstream"
+		upRules, upOutbounds, upFallback, err := upstreamOutboundsForRendered(doc, renderedTags)
+		if err != nil {
+			return nil, "", nil, nil, fmt.Errorf("upstream: %w", err)
+		}
+		upTags := make([]string, 0, len(upOutbounds))
+		for tag := range upOutbounds {
+			upTags = append(upTags, tag)
+		}
+		sort.Strings(upTags)
+		for _, tag := range upTags {
+			outbounds = append(outbounds, renderSingboxUpstreamOutboundTag(upOutbounds[tag], tag))
+		}
+		if len(upRules) > 0 {
+			sbRules := make([]any, 0, len(upRules))
+			for _, tag := range upTags {
+				tags, ok := upRules[tag]
+				if !ok {
+					continue
+				}
+				sort.Strings(tags)
+				sbRules = append(sbRules, map[string]any{"inbound": tags, "outbound": tag})
 			}
+			route["rules"] = sbRules
+		}
+		if upFallback {
+			route["final"] = "upstream"
 		}
 	}
 
@@ -331,8 +357,15 @@ func renderSingboxConfig(doc *nodeConfig, certsDir string) (configJSON []byte, s
 // the target domain reaches the proxy unresolved (ATYP 0x03), see
 // agent-020-changes.md.
 func renderSingboxUpstreamOutbound(u *configUpstream) map[string]any {
+	return renderSingboxUpstreamOutboundTag(u, "upstream")
+}
+
+// renderSingboxUpstreamOutboundTag is renderSingboxUpstreamOutbound
+// with an explicit tag (agent 0.1.13): custom inbounds get
+// "upstream-<first-tag>" outbounds.
+func renderSingboxUpstreamOutboundTag(u *configUpstream, tag string) map[string]any {
 	ob := map[string]any{
-		"type": "socks", "tag": "upstream",
+		"type": "socks", "tag": tag,
 		"server": u.Host, "server_port": u.Port,
 		"version": "5",
 	}
