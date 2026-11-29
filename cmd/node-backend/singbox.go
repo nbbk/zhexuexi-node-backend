@@ -151,7 +151,22 @@ func singboxTLS(domain, crt, key string, alpn []string) map[string]any {
 //   - two enabled sing-box inbounds on the same UDP port is an error
 //     (the panel already guards UDP 443; the agent is the last line),
 //     same for the same TCP port.
+//   - upstream SOCKS5 (agent 0.1.10): when doc.Upstream is set, a
+//     "upstream" socks outbound is added and route.final points at
+//     it; without it the outbounds stay direct + block and
+//     route.final stays "direct", byte-identical to before. The
+//     socks outbound sends the target domain to the proxy (ATYP
+//     0x03) instead of resolving it locally — verified live against
+//     sing-box 1.14.4, see agent-020-changes.md. UDP goes through
+//     the same outbound; sandbox loopback UDP cannot be tested
+//     locally, so UDP end-to-end is left for real-device
+//     verification.
 func renderSingboxConfig(doc *nodeConfig, certsDir string) (configJSON []byte, sha string, skippedTags []string, needsCertTags []string, err error) {
+	if doc.Upstream != nil {
+		if err := doc.Upstream.validate(); err != nil {
+			return nil, "", nil, nil, fmt.Errorf("upstream: %w", err)
+		}
+	}
 	inbounds := []singboxInbound{}
 	usedUDPPorts := map[int]string{}
 	usedTCPPorts := map[int]string{}
@@ -253,6 +268,16 @@ func renderSingboxConfig(doc *nodeConfig, certsDir string) (configJSON []byte, s
 	}
 	sort.Strings(statsUserList)
 
+	outbounds := []any{
+		map[string]any{"type": "direct", "tag": "direct"},
+		map[string]any{"type": "block", "tag": "block"},
+	}
+	route := map[string]any{"final": "direct"}
+	if doc.Upstream != nil {
+		outbounds = append(outbounds, renderSingboxUpstreamOutbound(doc.Upstream))
+		route["final"] = "upstream"
+	}
+
 	cfg := singboxConfig{
 		Log: map[string]any{"level": "warn"},
 		Experimental: map[string]any{
@@ -265,12 +290,9 @@ func renderSingboxConfig(doc *nodeConfig, certsDir string) (configJSON []byte, s
 				},
 			},
 		},
-		Inbounds: inbounds,
-		Outbounds: []any{
-			map[string]any{"type": "direct", "tag": "direct"},
-			map[string]any{"type": "block", "tag": "block"},
-		},
-		Route: map[string]any{"final": "direct"},
+		Inbounds:  inbounds,
+		Outbounds: outbounds,
+		Route:     route,
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
@@ -278,6 +300,26 @@ func renderSingboxConfig(doc *nodeConfig, certsDir string) (configJSON []byte, s
 	}
 	sum := sha256.Sum256(data)
 	return data, hex.EncodeToString(sum[:]), skippedTags, needsCertTags, nil
+}
+
+// renderSingboxUpstreamOutbound renders the SOCKS5 upstream
+// outbound (agent 0.1.10). The shape is sing-box 1.14.4's socks
+// outbound: server/server_port, version "5", username/password
+// omitted when there is no authentication. Verified with
+// `sing-box check` and a live run against a mock SOCKS5 server —
+// the target domain reaches the proxy unresolved (ATYP 0x03), see
+// agent-020-changes.md.
+func renderSingboxUpstreamOutbound(u *configUpstream) map[string]any {
+	ob := map[string]any{
+		"type": "socks", "tag": "upstream",
+		"server": u.Host, "server_port": u.Port,
+		"version": "5",
+	}
+	if u.Username != "" {
+		ob["username"] = u.Username
+		ob["password"] = u.Password
+	}
+	return ob
 }
 
 // validateSingboxConfig runs `sing-box check -c <path>` and returns an

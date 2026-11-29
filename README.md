@@ -3,9 +3,8 @@
 轻量节点后端 agent：跑在落地机上的静态 Go 二进制。面板是唯一的事实
 来源；agent 只做节点拉取（60 秒 ETag），不做面板推送。
 
-当前版 v0.1.9（切片 11：一键安装脚本定稿，装 agent＋Xray-core
-v26.11.9＋sing-box 1.14.4 自编译版＋systemd＋入网；agent 监管
-Xray 与 sing-box 双核心）。
+当前版 v0.1.10（上游 SOCKS5：节点配了上游代理时 Xray 与 sing-box
+的全部出站流量经该代理出去，TCP＋UDP；没配时行为与原来一致）。
 
 切片 4 的功能：流量上报与计量（`QueryStats` 读 `user>>>`／
 `inbound>>>`、60 秒上报 `POST /api/v1/node/traffic`、本地 spool
@@ -43,7 +42,7 @@ DRY_RUN=1 ./install-node-backend.sh --panel https://example.com:11111 \
 ```
 
 安装脚本优先从 GitHub Release 下二进制
-（`releases/download/v0.1.9/node-backend-<amd64|arm64>`），下不到则
+（`releases/download/v0.1.10/node-backend-<amd64|arm64>`），下不到则
 改走源码编译兜底（`git clone` 仓库，缺 Go 时下载 Go 1.22.2 装到
 `/usr/local/go`，`CGO_ENABLED=0 go build`；兜底需要 git，缺了脚本
 会明说并停下）。同一次 Release 里还带 sing-box 自编译二进制
@@ -64,7 +63,7 @@ tar 时先按检测到的包管理器（按 apt-get／dnf／yum／apk 顺序取�
 
 ```bash
 node-backend version
-# node-backend 0.1.9
+# node-backend 0.1.10
 
 node-backend join --panel https://example.com:11111 \
   --token join_11111111111111111111111111111111 --node-id 1
@@ -88,7 +87,7 @@ node-backend run [--config-dir DIR] [--state-dir DIR]
 
 读配置，立即拉一次配置，之后每 60 秒拉一次
 （`GET /api/v1/node/config`，mTLS 出示入网证书，带
-`If-None-Match` 与 `X-Node-Backend-Version: 0.1.9`）：
+`If-None-Match` 与 `X-Node-Backend-Version: 0.1.10`）：
 
 - 200 非删除：把 `config_version` / `etag` / `last_pull` 写状态文件，
   再把配置渲染成 Xray 配置并应用（见下）；
@@ -115,6 +114,17 @@ node-backend run [--config-dir DIR] [--state-dir DIR]
   HY2／TUIC／AnyTLS 入站由 sing-box 渲染，不进 Xray 配置；
   TLS 入站没证书时报错（证书是切片 7 的事）。
   渲染前先 `xray run -test` 校验，校验不过不应用。
+- 上游 SOCKS5（0.1.10）：面板下发的节点配置里 `upstream`
+  对象（`{host, port, username?, password?}`）只在配了上游时
+  出现；有上游时 Xray 与 sing-box 各加一个 tag `upstream` 的
+  socks 出站：Xray 用一条兜底路由规则（network tcp,udp，放
+  在 api 规则之后）指过去——Xray 没有 routing.final 字段，
+  写 `final` 会被静默忽略、流量仍走第一个出站 direct；
+  sing-box 用 route.final 指过去。全部出站流量（TCP＋UDP）
+  经该代理出去，目标域名由代理端解析（节点本地不解析）；没
+  配时出站保持 freedom／direct 原样。agent 自身拉配置与上报
+  走进程自己的 mTLS HTTP，不经核心出站、不受上游影响；流量
+  计费按入站／按人统计（V2Ray API 入站侧），出站改道不影响。
 - 监管：Xray 子进程被 kill 后 5 秒内拉起；连续 3 次 10 秒内退出
   则退避 60 秒并记最近错误。`Start()` 在看护循环活着时是 no-op
   （看护循环自己负责重启，避免双 Xray）；`Stop()` 后的 supervisor

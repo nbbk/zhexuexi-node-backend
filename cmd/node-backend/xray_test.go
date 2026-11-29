@@ -708,6 +708,162 @@ func TestValidateXrayConfigWithBackupProtocols(t *testing.T) {
 	}
 }
 
+// findOutbound returns the outbound object with the given tag from a
+// decoded core config (shared by the Xray and sing-box upstream tests).
+func findOutbound(t *testing.T, doc map[string]any, tag string) map[string]any {
+	t.Helper()
+	raw, ok := doc["outbounds"].([]any)
+	if !ok {
+		t.Fatalf("outbounds missing: %v", doc)
+	}
+	for _, r := range raw {
+		m, ok := r.(map[string]any)
+		if !ok {
+			t.Fatalf("outbound is not an object: %v", r)
+		}
+		if m["tag"] == tag {
+			return m
+		}
+	}
+	t.Fatalf("outbound %q not found in %v", tag, doc)
+	return nil
+}
+
+// TestRenderUpstreamXray (agent 0.1.10): with an upstream configured
+// the render adds a socks "upstream" outbound and a catch-all routing
+// rule pointing at it; without one the render is byte-identical to
+// before. (Xray has no routing.final — a "final" key is silently
+// ignored and traffic falls through to the first outbound, direct;
+// verified live, see agent-020-changes.md.)
+func TestRenderUpstreamXray(t *testing.T) {
+	plain, _, _, _, err := renderXrayConfig(testRealityDoc(), 10085, "")
+	if err != nil {
+		t.Fatalf("render plain: %v", err)
+	}
+
+	doc := testRealityDoc()
+	doc.Upstream = &configUpstream{Host: "203.0.113.10", Port: 11080, Username: "res-user", Password: "res-pass"}
+	data, _, _, _, err := renderXrayConfig(doc, 10085, "")
+	if err != nil {
+		t.Fatalf("render upstream: %v", err)
+	}
+	p := parseXrayJSON(t, data)
+	up := findOutbound(t, p.m, "upstream")
+	if up["protocol"] != "socks" {
+		t.Errorf("upstream protocol = %v, want socks", up["protocol"])
+	}
+	servers, ok := strMap(t, up["settings"])["servers"].([]any)
+	if !ok || len(servers) != 1 {
+		t.Fatalf("upstream servers = %v, want one server", strMap(t, up["settings"])["servers"])
+	}
+	server := strMap(t, servers[0])
+	if server["address"] != "203.0.113.10" || server["port"] != float64(11080) {
+		t.Errorf("upstream server = %v, want 203.0.113.10:11080", server)
+	}
+	users, ok := server["users"].([]any)
+	if !ok || len(users) != 1 {
+		t.Fatalf("upstream users = %v, want one user", server["users"])
+	}
+	if user := strMap(t, users[0]); user["user"] != "res-user" || user["pass"] != "res-pass" {
+		t.Errorf("upstream user = %v, want res-user/res-pass", user)
+	}
+	routing := strMap(t, p.m["routing"])
+	if _, ok := routing["final"]; ok {
+		t.Errorf("routing carries a final key (Xray has no such field): %v", routing)
+	}
+	// The api rule is untouched and still first; the catch-all rule
+	// is last (rules are first-match, so the api door never goes
+	// through the proxy).
+	rules, ok := routing["rules"].([]any)
+	if !ok || len(rules) != 2 {
+		t.Fatalf("routing rules = %v, want api rule + catch-all rule", routing["rules"])
+	}
+	if rule := strMap(t, rules[0]); rule["outboundTag"] != "api" {
+		t.Errorf("first rule = %v, want the api rule", rule)
+	}
+	if rule := strMap(t, rules[1]); rule["outboundTag"] != "upstream" || rule["network"] != "tcp,udp" {
+		t.Errorf("catch-all rule = %v, want network tcp,udp -> upstream", rule)
+	}
+	// The direct outbound stays: only the final changes, so an
+	// explicit per-rule override could still use it.
+	if findOutbound(t, p.m, "direct")["protocol"] != "freedom" {
+		t.Errorf("direct outbound changed")
+	}
+
+	// No authentication: users is omitted, not an empty list.
+	docNoAuth := testRealityDoc()
+	docNoAuth.Upstream = &configUpstream{Host: "203.0.113.10", Port: 11080}
+	dataNoAuth, _, _, _, err := renderXrayConfig(docNoAuth, 10085, "")
+	if err != nil {
+		t.Fatalf("render no-auth upstream: %v", err)
+	}
+	serverNoAuth := strMap(t, strMap(t, findOutbound(t, parseXrayJSON(t, dataNoAuth).m, "upstream")["settings"])["servers"].([]any)[0])
+	if _, ok := serverNoAuth["users"]; ok {
+		t.Errorf("no-auth upstream server carries users: %v", serverNoAuth)
+	}
+
+	// No upstream: byte-identical to the plain render (one rule, no
+	// catch-all).
+	docNil := testRealityDoc()
+	docNil.Upstream = nil
+	dataNil, _, _, _, err := renderXrayConfig(docNil, 10085, "")
+	if err != nil {
+		t.Fatalf("render nil upstream: %v", err)
+	}
+	if string(dataNil) != string(plain) {
+		t.Errorf("nil-upstream render differs from plain render")
+	}
+	pNil := parseXrayJSON(t, dataNil)
+	if rulesNil, ok := strMap(t, pNil.m["routing"])["rules"].([]any); !ok || len(rulesNil) != 1 {
+		t.Errorf("nil-upstream routing rules = %v, want the single api rule", pNil.m["routing"])
+	}
+
+	// Invalid upstream fails the render (fail closed, no half config).
+	for _, bad := range []*configUpstream{
+		{Host: "", Port: 11080},
+		{Host: "203.0.113.10", Port: 0},
+		{Host: "203.0.113.10", Port: 70000},
+		{Host: "203.0.113.10", Port: 11080, Username: "only-user"},
+		{Host: "203.0.113.10", Port: 11080, Password: "only-pass"},
+	} {
+		d := testRealityDoc()
+		d.Upstream = bad
+		if _, _, _, _, err := renderXrayConfig(d, 10085, ""); err == nil {
+			t.Errorf("upstream %+v rendered without error", bad)
+		}
+	}
+}
+
+// TestValidateXrayConfigUpstream runs the real Xray binary (pinned
+// 26.11.9) against the rendered config with an upstream: `xray run
+// -test` must pass. (Note: -test alone cannot prove the routing
+// works — it also passed with a bogus routing.final key, which Xray
+// silently ignores. The live routing proof is
+// TestUpstreamDNSPassthrough.)
+func TestValidateXrayConfigUpstream(t *testing.T) {
+	xrayBin := os.Getenv("XRAY_BIN")
+	if xrayBin == "" {
+		xrayBin = filepath.Join(os.Getenv("HOME"), "workspace", "toolchains", "xray", "xray")
+	}
+	if _, err := os.Stat(xrayBin); err != nil {
+		t.Skipf("no xray binary at %s", xrayBin)
+	}
+	doc := testRealityDoc()
+	doc.Upstream = &configUpstream{Host: "203.0.113.10", Port: 11080, Username: "res-user", Password: "res-pass"}
+	data, _, _, _, err := renderXrayConfig(doc, 10085, "")
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "xray.json")
+	if err := os.WriteFile(cfgPath, data, 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	if err := validateXrayConfig(xrayBin, cfgPath); err != nil {
+		t.Fatalf("real xray rejected the upstream config: %v", err)
+	}
+}
+
 // --- Slice 6 e2e helpers: a minimal Shadowsocks AEAD (aes-128-gcm)
 // TCP client and a SOCKS5 client, speaking to the real Xray binary.
 // Only the TCP path is exercised: the sandbox forbids UDP sockets,

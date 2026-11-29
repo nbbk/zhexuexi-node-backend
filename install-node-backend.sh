@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install zhexuexi node-backend agent 0.1.9 on a landing (node) machine.
+# Install zhexuexi node-backend agent 0.1.10 on a landing (node) machine.
 # Installs the agent + the pinned Xray-core v26.11.9 + sing-box 1.14.4
 # (self-built with V2Ray API, slice 11); the agent supervises Xray and
 # sing-box and renders their configs from the panel.
@@ -19,7 +19,7 @@
 # self-check.
 set -euo pipefail
 
-VERSION="0.1.9"
+VERSION="0.1.10"
 XRAY_VERSION="26.11.9"
 SINGBOX_VERSION="1.14.4"
 REPO="nbbk/zhexuexi-node-backend"

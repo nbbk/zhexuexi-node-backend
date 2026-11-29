@@ -91,9 +91,30 @@ type xrayConfig struct {
 //     (the panel already guards this; the agent is the last line).
 //     The check covers the slice 6 inbounds too: SS and SOCKS5 listen
 //     on TCP as well as UDP, so they share the usedTCPPorts map.
+//   - upstream SOCKS5 (agent 0.1.10): when doc.Upstream is set, all
+//     egress goes through a "upstream" socks outbound, selected by a
+//     catch-all routing rule (network tcp,udp) appended after the api
+//     rule; without it the outbounds stay freedom/direct +
+//     blackhole/block and the routing stays one rule, byte-identical
+//     to before. There is NO routing.final in Xray: Xray 26.11.9
+//     silently ignores an unknown "final" key (verified live —
+//     traffic went to direct, the first outbound — while `xray run
+//     -test` still passed), and a rule with no matcher fields is
+//     rejected ("no effective fields"), so the network matcher is
+//     the catch-all. The socks outbound sends the target domain to
+//     the proxy (ATYP 0x03) instead of resolving it locally —
+//     verified live against Xray 26.11.9, see agent-020-changes.md.
+//     UDP goes through the same outbound via UDP associate;
+//     sandbox loopback UDP cannot be tested locally, so UDP
+//     end-to-end is left for real-device verification.
 func renderXrayConfig(doc *nodeConfig, apiPort int, certsDir string) (configJSON []byte, sha string, skippedTags []string, needsCertTags []string, err error) {
 	if apiPort <= 0 || apiPort > 65535 {
 		return nil, "", nil, nil, fmt.Errorf("invalid api port %d", apiPort)
+	}
+	if doc.Upstream != nil {
+		if err := doc.Upstream.validate(); err != nil {
+			return nil, "", nil, nil, fmt.Errorf("upstream: %w", err)
+		}
 	}
 	inbounds := []xrayInbound{
 		{
@@ -147,6 +168,21 @@ func renderXrayConfig(doc *nodeConfig, apiPort int, certsDir string) (configJSON
 	sort.Strings(skippedTags)
 	sort.Strings(needsCertTags)
 
+	outbounds := []any{
+		map[string]any{"protocol": "freedom", "tag": "direct"},
+		map[string]any{"protocol": "blackhole", "tag": "block"},
+	}
+	rules := []any{
+		map[string]any{"type": "field", "inboundTag": []string{"api"}, "outboundTag": "api"},
+	}
+	if doc.Upstream != nil {
+		outbounds = append(outbounds, renderUpstreamOutbound(doc.Upstream))
+		// Catch-all last: rules are first-match, so the api rule
+		// above still wins for the API door.
+		rules = append(rules, map[string]any{"type": "field", "network": "tcp,udp", "outboundTag": "upstream"})
+	}
+	routing := map[string]any{"rules": rules}
+
 	cfg := xrayConfig{
 		Log: map[string]any{"loglevel": "warning"},
 		API: map[string]any{
@@ -160,16 +196,9 @@ func renderXrayConfig(doc *nodeConfig, apiPort int, certsDir string) (configJSON
 			},
 			"system": map[string]any{"statsInboundUplink": true, "statsInboundDownlink": true},
 		},
-		Inbounds: inbounds,
-		Outbounds: []any{
-			map[string]any{"protocol": "freedom", "tag": "direct"},
-			map[string]any{"protocol": "blackhole", "tag": "block"},
-		},
-		Routing: map[string]any{
-			"rules": []any{
-				map[string]any{"type": "field", "inboundTag": []string{"api"}, "outboundTag": "api"},
-			},
-		},
+		Inbounds:  inbounds,
+		Outbounds: outbounds,
+		Routing:   routing,
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
@@ -177,6 +206,24 @@ func renderXrayConfig(doc *nodeConfig, apiPort int, certsDir string) (configJSON
 	}
 	sum := sha256.Sum256(data)
 	return data, hex.EncodeToString(sum[:]), skippedTags, needsCertTags, nil
+}
+
+// renderUpstreamOutbound renders the SOCKS5 upstream outbound
+// (agent 0.1.10). The shape is Xray 26.11.9's socks outbound:
+// servers[].address/port, with users omitted when there is no
+// authentication (an empty users list would fail validation).
+// Routing to it is a catch-all rule, not routing.final — Xray has no
+// such field (see renderXrayConfig).
+func renderUpstreamOutbound(u *configUpstream) map[string]any {
+	server := map[string]any{"address": u.Host, "port": u.Port}
+	if u.Username != "" {
+		server["users"] = []any{map[string]any{"user": u.Username, "pass": u.Password}}
+	}
+	return map[string]any{
+		"protocol": "socks",
+		"tag":      "upstream",
+		"settings": map[string]any{"servers": []any{server}},
+	}
 }
 
 // vlessClients turns panel users into VLESS client entries. Disabled

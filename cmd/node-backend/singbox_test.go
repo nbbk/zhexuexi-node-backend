@@ -278,6 +278,114 @@ func TestRenderSingboxConfigUDPPortConflict(t *testing.T) {
 	}
 }
 
+// TestRenderUpstreamSingbox (agent 0.1.10): with an upstream
+// configured the render adds a socks "upstream" outbound and points
+// route.final at it; without one the render is byte-identical to
+// before.
+func TestRenderUpstreamSingbox(t *testing.T) {
+	certsDir := filepath.Join(t.TempDir(), "certs")
+	writeTestCert(t, certsDir, 1, "node.example.com")
+	plain, _, _, _, err := renderSingboxConfig(testSingboxDoc(), certsDir)
+	if err != nil {
+		t.Fatalf("render plain: %v", err)
+	}
+
+	doc := testSingboxDoc()
+	doc.Upstream = &configUpstream{Host: "203.0.113.10", Port: 11080, Username: "res-user", Password: "res-pass"}
+	data, _, _, _, err := renderSingboxConfig(doc, certsDir)
+	if err != nil {
+		t.Fatalf("render upstream: %v", err)
+	}
+	decoded := decodeSingbox(t, data)
+	up := findOutbound(t, decoded, "upstream")
+	if up["type"] != "socks" {
+		t.Errorf("upstream type = %v, want socks", up["type"])
+	}
+	if up["server"] != "203.0.113.10" || up["server_port"] != float64(11080) {
+		t.Errorf("upstream server = %v:%v, want 203.0.113.10:11080", up["server"], up["server_port"])
+	}
+	if up["version"] != "5" {
+		t.Errorf("upstream version = %v, want 5", up["version"])
+	}
+	if up["username"] != "res-user" || up["password"] != "res-pass" {
+		t.Errorf("upstream auth = %v/%v, want res-user/res-pass", up["username"], up["password"])
+	}
+	route, ok := decoded["route"].(map[string]any)
+	if !ok || route["final"] != "upstream" {
+		t.Errorf("route = %v, want final upstream", decoded["route"])
+	}
+	if findOutbound(t, decoded, "direct")["type"] != "direct" {
+		t.Errorf("direct outbound changed")
+	}
+
+	// No authentication: username/password are omitted.
+	docNoAuth := testSingboxDoc()
+	docNoAuth.Upstream = &configUpstream{Host: "203.0.113.10", Port: 11080}
+	dataNoAuth, _, _, _, err := renderSingboxConfig(docNoAuth, certsDir)
+	if err != nil {
+		t.Fatalf("render no-auth upstream: %v", err)
+	}
+	upNoAuth := findOutbound(t, decodeSingbox(t, dataNoAuth), "upstream")
+	if _, ok := upNoAuth["username"]; ok {
+		t.Errorf("no-auth upstream carries username: %v", upNoAuth)
+	}
+	if _, ok := upNoAuth["password"]; ok {
+		t.Errorf("no-auth upstream carries password: %v", upNoAuth)
+	}
+
+	// No upstream: byte-identical to the plain render.
+	docNil := testSingboxDoc()
+	docNil.Upstream = nil
+	dataNil, _, _, _, err := renderSingboxConfig(docNil, certsDir)
+	if err != nil {
+		t.Fatalf("render nil upstream: %v", err)
+	}
+	if string(dataNil) != string(plain) {
+		t.Errorf("nil-upstream render differs from plain render")
+	}
+	if routeNil, ok := decodeSingbox(t, dataNil)["route"].(map[string]any); !ok || routeNil["final"] != "direct" {
+		t.Errorf("nil-upstream route = %v, want final direct", decodeSingbox(t, dataNil)["route"])
+	}
+
+	// Invalid upstream fails the render (fail closed, no half config).
+	for _, bad := range []*configUpstream{
+		{Host: "", Port: 11080},
+		{Host: "203.0.113.10", Port: 0},
+		{Host: "203.0.113.10", Port: 70000},
+		{Host: "203.0.113.10", Port: 11080, Username: "only-user"},
+		{Host: "203.0.113.10", Port: 11080, Password: "only-pass"},
+	} {
+		d := testSingboxDoc()
+		d.Upstream = bad
+		if _, _, _, _, err := renderSingboxConfig(d, certsDir); err == nil {
+			t.Errorf("upstream %+v rendered without error", bad)
+		}
+	}
+}
+
+// TestValidateSingboxConfigUpstream runs the real sing-box binary
+// (the custom 1.14.4 build with V2Ray API) `check` against the
+// rendered config with an upstream: the check must pass.
+func TestValidateSingboxConfigUpstream(t *testing.T) {
+	bin := realSingboxBin(t)
+	certsDir := filepath.Join(t.TempDir(), "certs")
+	writeTestCert(t, certsDir, 1, "node.example.com")
+	doc := testSingboxDoc()
+	doc.Upstream = &configUpstream{Host: "203.0.113.10", Port: 11080, Username: "res-user", Password: "res-pass"}
+	data, _, _, _, err := renderSingboxConfig(doc, certsDir)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "sing-box.json")
+	if err := os.WriteFile(cfgPath, data, 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	if err := validateSingboxConfig(bin, cfgPath); err != nil {
+		t.Fatalf("real sing-box rejected the upstream config: %v", err)
+	}
+}
+
 // TestCheckCrossCoreTCPPorts: an Xray TCP inbound and an AnyTLS
 // inbound on the same port collide; different ports and the loopback
 // API door do not.

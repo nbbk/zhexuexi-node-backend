@@ -65,6 +65,36 @@ type configCert struct {
 	Key string `json:"key"`
 }
 
+// configUpstream is the node-level upstream SOCKS5 proxy from GET
+// /api/v1/node/config (agent 0.1.10). It only appears when the panel
+// has an upstream configured for this node; absent means direct
+// egress, exactly as before. Username/Password are empty when the
+// proxy has no authentication.
+type configUpstream struct {
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	Username string `json:"username,omitempty"`
+	Password string `json:"password,omitempty"`
+}
+
+// validate checks an upstream proxy config: host must be a non-empty
+// hostname or IP, port 1-65535, and username/password must be both
+// empty (no auth) or both set. A panel-sent upstream that fails
+// validation is a render error (fail closed: never render a
+// half-configured outbound).
+func (u *configUpstream) validate() error {
+	if strings.TrimSpace(u.Host) == "" {
+		return fmt.Errorf("missing upstream host")
+	}
+	if u.Port <= 0 || u.Port > 65535 {
+		return fmt.Errorf("invalid upstream port %d", u.Port)
+	}
+	if (u.Username == "") != (u.Password == "") {
+		return fmt.Errorf("upstream username and password must be both set or both empty")
+	}
+	return nil
+}
+
 // nodeConfig is the body of GET /api/v1/node/config. Certs arrive
 // with the config in slice 7 (build plan §12 slice 7) and are
 // written to <config-dir>/certs/<ref>.crt/.key by syncCerts.
@@ -77,6 +107,7 @@ type nodeConfig struct {
 	Inbounds      []configInbound `json:"inbounds"`
 	Users         []configUser    `json:"users"`
 	Certs         []configCert    `json:"certs"`
+	Upstream      *configUpstream `json:"upstream,omitempty"`
 	Error         string          `json:"error"`
 }
 
