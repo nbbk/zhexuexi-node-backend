@@ -230,20 +230,39 @@ func upstreamOutboundsForRendered(doc *nodeConfig, renderedTags []string) (rules
 	return rules, outbounds, fallback, nil
 }
 
+// configAgentUpgrade is the self-upgrade instruction the panel sends
+// with the node config (panel 1.4.53). Absent or empty target =
+// no upgrade. The panel sets it from its global TargetAgentVersion;
+// the agent never queries GitHub itself for what to upgrade to.
+type configAgentUpgrade struct {
+	TargetVersion string `json:"target_version"`
+	// Assets maps runtime.GOARCH ("amd64"/"arm64") to its download.
+	Assets map[string]configAgentAsset `json:"assets"`
+}
+
+// configAgentAsset is one arch's download URL and expected SHA-256
+// (the .sha256 file from the GitHub Release, verified by the panel
+// when the target version was set).
+type configAgentAsset struct {
+	URL    string `json:"url"`
+	SHA256 string `json:"sha256"`
+}
+
 // nodeConfig is the body of GET /api/v1/node/config. Certs arrive
 // with the config in slice 7 (build plan §12 slice 7) and are
 // written to <config-dir>/certs/<ref>.crt/.key by syncCerts.
 type nodeConfig struct {
-	OK            bool            `json:"ok"`
-	NodeID        int             `json:"node_id"`
-	ConfigVersion int             `json:"config_version"`
-	ETag          string          `json:"etag"`
-	Deleted       bool            `json:"deleted"`
-	Inbounds      []configInbound `json:"inbounds"`
-	Users         []configUser    `json:"users"`
-	Certs         []configCert    `json:"certs"`
-	Upstream      *configUpstream `json:"upstream,omitempty"`
-	Error         string          `json:"error"`
+	OK            bool                `json:"ok"`
+	NodeID        int                 `json:"node_id"`
+	ConfigVersion int                 `json:"config_version"`
+	ETag          string              `json:"etag"`
+	Deleted       bool                `json:"deleted"`
+	Inbounds      []configInbound     `json:"inbounds"`
+	Users         []configUser        `json:"users"`
+	Certs         []configCert        `json:"certs"`
+	Upstream      *configUpstream     `json:"upstream,omitempty"`
+	AgentUpgrade  *configAgentUpgrade `json:"agent_upgrade,omitempty"`
+	Error         string              `json:"error"`
 }
 
 // pullStatus describes the outcome of one config pull.

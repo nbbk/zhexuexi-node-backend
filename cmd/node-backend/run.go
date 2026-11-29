@@ -26,6 +26,22 @@ type State struct {
 	ConfigVersion int    `json:"config_version"`
 	ETag          string `json:"etag"`
 	LastPull      string `json:"last_pull"`
+	// Self-upgrade pending state (panel 1.4.53, agent 0.1.14; see
+	// upgrade.go). The panel sets the target through the config
+	// document; pullOnce reconciles these fields on every 200, and
+	// the run loop acts on them once per cycle. They must survive
+	// a 304 (the target change itself flips the ETag, so afterwards
+	// every pull is a 304 until the next real config change) and
+	// survive the agent restart that an upgrade performs —
+	// otherwise a failed upgrade would never be retried.
+	PendingTargetVersion   string                      `json:"pending_target_version,omitempty"`
+	PendingAssets          map[string]configAgentAsset `json:"pending_assets,omitempty"`
+	PendingAttempts        int                         `json:"pending_attempts,omitempty"`
+	PendingNextRetryUnix   int64                       `json:"pending_next_retry_unix,omitempty"`
+	PendingPreviousVersion string                      `json:"pending_previous_version,omitempty"`
+	PendingSinceUnix       int64                       `json:"pending_since_unix,omitempty"`
+	FailedVersion          string                      `json:"failed_version,omitempty"`
+	FailedAt               string                      `json:"failed_at,omitempty"`
 }
 
 // configApplier applies a pulled panel config to Xray: render, test,
@@ -466,6 +482,13 @@ func (a *configApplier) applySingbox(nc *nodeConfig, xrayData []byte, certChange
 // AlterInbound, not a restart.
 func (a *configApplier) resyncAfterRestart(client *http.Client, cfg *Config, stateDir string) (runAction, error) {
 	log.Printf("a core restarted from disk config; forcing a full config re-sync")
+	// Self-upgrade (1.4.53): the re-sync below saves a fresh State,
+	// so load the current one first to carry the pending upgrade
+	// over (same as pullOnceWithApplier).
+	st, err := loadState(stateDir)
+	if err != nil {
+		return actionContinue, err
+	}
 	status, nc, err := pullConfig(client, cfg.PanelURL, "")
 	if err != nil {
 		return actionContinue, err
@@ -479,6 +502,20 @@ func (a *configApplier) resyncAfterRestart(client *http.Client, cfg *Config, sta
 			ETag:          nc.ETag,
 			LastPull:      time.Now().UTC().Format(time.RFC3339),
 		}
+		// Self-upgrade (1.4.53): a fresh State would drop the
+		// pending upgrade, so carry it over from the loaded state
+		// and reconcile it with the target the panel just sent
+		// (a new/changed target resets attempts and cooldown; a
+		// cleared target drops the pending record).
+		newState.PendingTargetVersion = st.PendingTargetVersion
+		newState.PendingAssets = st.PendingAssets
+		newState.PendingAttempts = st.PendingAttempts
+		newState.PendingNextRetryUnix = st.PendingNextRetryUnix
+		newState.PendingPreviousVersion = st.PendingPreviousVersion
+		newState.PendingSinceUnix = st.PendingSinceUnix
+		newState.FailedVersion = st.FailedVersion
+		newState.FailedAt = st.FailedAt
+		reconcilePendingUpgrade(newState, nc.AgentUpgrade)
 		if err := saveState(stateDir, newState); err != nil {
 			return actionContinue, fmt.Errorf("save state: %w", err)
 		}
@@ -723,6 +760,10 @@ func runAgent(args []string) error {
 	sbSup := newCoreSupervisor("sing-box", cfg.SingboxPath, cfg.SingboxConfigPath, "run", "-c", cfg.SingboxConfigPath)
 	applier := newConfigApplier(cfg, sup, sbSup)
 	reporter := newTrafficReporter(cfg, client, sup, sbSup, applier, nil)
+	// Self-upgrade (panel 1.4.53, agent 0.1.14): one check per pull
+	// cycle, reusing the 60 s cadence. No new timers, no new
+	// polling.
+	upg := newSelfUpgrader(*stateDir, func() { sup.Stop(); sbSup.Stop() })
 	pull := func() error {
 		_, err := pullOnceWithApplier(client, cfg, *stateDir, applier)
 		return err
@@ -765,6 +806,12 @@ func runAgent(args []string) error {
 		// for replay; it never stops the pull loop.
 		if err := reporter.tick(time.Now()); err != nil {
 			log.Printf("traffic report failed: %v; window spooled for replay", err)
+		}
+		// Self-upgrade (1.4.53): one check per cycle, after the
+		// pull and the traffic report. A check error is logged
+		// and retried next cycle; it never stops the pull loop.
+		if err := upg.checkCycle(err == nil); err != nil {
+			log.Printf("self-upgrade check failed: %v", err)
 		}
 		time.Sleep(PollInterval)
 	}
@@ -822,6 +869,20 @@ func pullOnceWithApplier(client *http.Client, cfg *Config, stateDir string, appl
 			ETag:          nc.ETag,
 			LastPull:      time.Now().UTC().Format(time.RFC3339),
 		}
+		// Self-upgrade (1.4.53): a fresh State would drop the
+		// pending upgrade, so carry it over from the loaded state
+		// and reconcile it with the target the panel just sent
+		// (a new/changed target resets attempts and cooldown; a
+		// cleared target drops the pending record).
+		newState.PendingTargetVersion = st.PendingTargetVersion
+		newState.PendingAssets = st.PendingAssets
+		newState.PendingAttempts = st.PendingAttempts
+		newState.PendingNextRetryUnix = st.PendingNextRetryUnix
+		newState.PendingPreviousVersion = st.PendingPreviousVersion
+		newState.PendingSinceUnix = st.PendingSinceUnix
+		newState.FailedVersion = st.FailedVersion
+		newState.FailedAt = st.FailedAt
+		reconcilePendingUpgrade(newState, nc.AgentUpgrade)
 		if err := saveState(stateDir, newState); err != nil {
 			return actionContinue, fmt.Errorf("save state: %w", err)
 		}

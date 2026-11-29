@@ -499,7 +499,7 @@ func TestMTLS(t *testing.T) {
 
 // TestVersionConstant pins the version string sent to the panel.
 func TestVersionConstant(t *testing.T) {
-	if Version != "0.1.13" {
+	if Version != "0.1.14" {
 		t.Errorf("Version = %q, want 0.1.11", Version)
 	}
 }
