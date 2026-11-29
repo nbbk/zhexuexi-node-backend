@@ -168,8 +168,10 @@ func TestRenderSingboxConfig(t *testing.T) {
 	if users[0].(map[string]any)["password"] != "11111111-2222-3333-4444-555555555555" {
 		t.Fatalf("hy2 password is not the user UUID: %v", users[0])
 	}
-	if users[0].(map[string]any)["name"] != "u-sub-su-1@node" {
-		t.Fatalf("hy2 name is not the user email: %v", users[0])
+	// 0.1.11: the sing-box metering name is the per-inbound stats
+	// identity (base + "#<tag>").
+	if users[0].(map[string]any)["name"] != "u-sub-su-1@node#hy2-443" {
+		t.Fatalf("hy2 name is not the user email + tag: %v", users[0])
 	}
 	tls, _ := hy2["tls"].(map[string]any)
 	if tls["enabled"] != true || tls["server_name"] != "node.example.com" || tls["certificate_path"] != filepath.Join(certsDir, "1.crt") || tls["key_path"] != filepath.Join(certsDir, "1.key") {
@@ -187,8 +189,10 @@ func TestRenderSingboxConfig(t *testing.T) {
 	if tusers[0].(map[string]any)["uuid"] != "11111111-2222-3333-4444-555555555555" || tusers[0].(map[string]any)["password"] != "11111111-2222-3333-4444-555555555555" {
 		t.Fatalf("tuic user is not uuid+password=UUID: %v", tusers[0])
 	}
-	if tusers[0].(map[string]any)["name"] != "u-sub-su-1@node" {
-		t.Fatalf("tuic name is not the user email: %v", tusers[0])
+	// 0.1.11: the sing-box metering name is the per-inbound stats
+	// identity (base + "#<tag>").
+	if tusers[0].(map[string]any)["name"] != "u-sub-su-1@node#tuic-443" {
+		t.Fatalf("tuic name is not the user email + tag: %v", tusers[0])
 	}
 
 	anytls := findInbound(t, inbounds, "anytls-443")
@@ -196,7 +200,8 @@ func TestRenderSingboxConfig(t *testing.T) {
 		t.Fatalf("anytls inbound wrong: %v", anytls)
 	}
 	ausers, _ := anytls["users"].([]any)
-	if ausers[0].(map[string]any)["name"] != "u-sub-su-1@node" || ausers[0].(map[string]any)["password"] != "11111111-2222-3333-4444-555555555555" {
+	// 0.1.11: the anytls user name is the per-inbound stats identity.
+	if ausers[0].(map[string]any)["name"] != "u-sub-su-1@node#anytls-443" || ausers[0].(map[string]any)["password"] != "11111111-2222-3333-4444-555555555555" {
 		t.Fatalf("anytls user wrong: %v", ausers[0])
 	}
 	if atls, _ := anytls["tls"].(map[string]any); atls["alpn"] != nil {
@@ -216,8 +221,20 @@ func TestRenderSingboxConfig(t *testing.T) {
 	if tags, _ := stats["inbounds"].([]any); len(tags) != 3 || tags[0] != "anytls-443" || tags[1] != "hy2-443" || tags[2] != "tuic-443" {
 		t.Fatalf("v2ray_api stats inbounds = %v, want sorted [anytls-443 hy2-443 tuic-443]", tags)
 	}
-	if names, _ := stats["users"].([]any); len(names) != 2 || names[0] != "u-sub-su-1@node" || names[1] != "u-sub-su-2@node" {
-		t.Fatalf("v2ray_api stats users = %v, want [u-sub-su-1@node u-sub-su-2@node]", names)
+	// 0.1.11: the stats users list carries one identity per (user,
+	// inbound) — two users on three inbounds, sorted.
+	wantNames := []string{
+		"u-sub-su-1@node#anytls-443", "u-sub-su-1@node#hy2-443", "u-sub-su-1@node#tuic-443",
+		"u-sub-su-2@node#anytls-443", "u-sub-su-2@node#hy2-443", "u-sub-su-2@node#tuic-443",
+	}
+	if names, _ := stats["users"].([]any); len(names) != len(wantNames) {
+		t.Fatalf("v2ray_api stats users = %v, want %v", names, wantNames)
+	} else {
+		for i, want := range wantNames {
+			if names[i] != want {
+				t.Fatalf("v2ray_api stats users = %v, want %v", names, wantNames)
+			}
+		}
 	}
 	route, _ := doc["route"].(map[string]any)
 	if route["final"] != "direct" {

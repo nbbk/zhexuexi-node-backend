@@ -267,14 +267,21 @@ func (c *cliAlterClient) RemoveUsers(ctx context.Context, serverAddr string, tar
 
 // byInboundSets splits an effective user set per VLESS inbound tag:
 // a user with an empty inbounds field belongs to every target, a
-// user with a list only to the listed tags.
+// user with a list only to the listed tags. Each per-tag set is
+// keyed by the per-inbound stats identity (0.1.11: base email +
+// "#<tag>") and the values carry that identity in Email, so the
+// sets compare like-for-like with the disk-parsed sets (whose keys
+// are the rendered emails) and hot-apply adds/removes the right
+// identity on each inbound.
 func byInboundSets(users map[string]configUser, targets []vlessTarget) map[string]map[string]configUser {
 	out := map[string]map[string]configUser{}
 	for _, t := range targets {
 		set := map[string]configUser{}
 		for email, u := range users {
 			if len(u.Inbounds) == 0 || slicesContains(u.Inbounds, t.Tag) {
-				set[email] = u
+				id := statsEmail(email, t.Tag)
+				u.Email = id
+				set[id] = u
 			}
 		}
 		out[t.Tag] = set
@@ -400,8 +407,20 @@ func usersAndStructureFromRendered(data []byte) (map[string]configUser, map[stri
 			if email == "" || id == "" {
 				continue
 			}
+			// (0.1.11) The rendered email is the per-inbound stats
+			// identity (base + "#<tag>"): the per-tag set keeps it
+			// verbatim as key and value, so diffs compare
+			// like-for-like. The merged set is keyed by the BASE
+			// email (suffix stripped) so the applied-users snapshot
+			// stays base-keyed like the fresh-apply path's
+			// effectiveUsers map; traffic attribution splits the
+			// suffix back out in buildReport.
 			u := configUser{Email: email, VLESSUUID: id}
-			users[email] = u
+			if base, _, ok := splitStatsEmail(email); ok {
+				users[base] = configUser{Email: base, VLESSUUID: id}
+			} else {
+				users[email] = u
+			}
 			set[email] = u
 		}
 		byInbound[in.Tag] = set

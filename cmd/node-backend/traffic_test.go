@@ -152,6 +152,96 @@ func TestAttributeInbound(t *testing.T) {
 	}
 }
 
+// TestStatsEmailRoundTrip: the per-inbound stats identity (0.1.11)
+// round-trips, and unsuffixed identities split to (base, "", false).
+func TestStatsEmailRoundTrip(t *testing.T) {
+	if got := statsEmail("u-sub-su-1@node", "reality-443"); got != "u-sub-su-1@node#reality-443" {
+		t.Fatalf("statsEmail = %q, want u-sub-su-1@node#reality-443", got)
+	}
+	if got := statsEmail("u-sub-su-1@node", ""); got != "u-sub-su-1@node" {
+		t.Fatalf("statsEmail empty tag = %q, want the base email unchanged", got)
+	}
+	base, tag, ok := splitStatsEmail("u-sub-su-1@node#reality-443")
+	if !ok || base != "u-sub-su-1@node" || tag != "reality-443" {
+		t.Fatalf("splitStatsEmail = (%q, %q, %v), want (u-sub-su-1@node, reality-443, true)", base, tag, ok)
+	}
+	if base, tag, ok := splitStatsEmail("u-sub-su-1@node"); ok || base != "u-sub-su-1@node" || tag != "" {
+		t.Fatalf("splitStatsEmail unsuffixed = (%q, %q, %v), want (u-sub-su-1@node, \"\", false)", base, tag, ok)
+	}
+	// userKeyForEmail strips the suffix before deriving the key.
+	if got := userKeyForEmail("u-sub-su-1@node#xhttp-443"); got != "subuser:su-1" {
+		t.Fatalf("userKeyForEmail suffixed = %q, want subuser:su-1", got)
+	}
+}
+
+// TestBuildReportPerInboundRows: one user with traffic on two
+// inbounds (0.1.11 suffixed counters) reports one row per (user,
+// inbound) with the exact tag — the per-inbound multiplier needs
+// this, the old first-inbound attribution would have merged them.
+func TestBuildReportPerInboundRows(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &Config{
+		PanelURL: "http://example.com:11111", NodeID: 1,
+		XrayPath: "/usr/local/bin/xray", XrayConfigPath: filepath.Join(dir, "xray.json"),
+		APIPort: 10085, SpoolPath: filepath.Join(dir, "spool.json"),
+	}
+	sup := newSupervisor(cfg.XrayPath, cfg.XrayConfigPath)
+	ap := newConfigApplier(cfg, sup, nil)
+	users := effectiveUsers(testRealityDoc().Users)
+	targets, err := vlessTargets(testRealityDoc(), "")
+	if err != nil {
+		t.Fatalf("vlessTargets: %v", err)
+	}
+	ap.setApplied(12, users, byInboundSets(users, targets), targets, "deadbeef")
+
+	rep := newTrafficReporter(cfg, nil, sup, nil, ap, nil)
+	delta := statsDelta{
+		users: map[string][2]int64{
+			"u-sub-su-1@node#reality-443": {100, 200},
+			"u-sub-su-1@node#xhttp-443":   {10, 20},
+			"u-merged-ms-1@node#hy2-443":  {5, 6}, // tag from the suffix, not from attributeInbound (which would say reality-443)
+		},
+		inbounds: map[string][2]int64{"reality-443": {100, 200}},
+	}
+	got := rep.buildReport(time.Unix(1799999400, 0), time.Unix(1799999460, 0), delta, users, targets)
+	if len(got.Users) != 3 {
+		t.Fatalf("users = %v, want 3 rows", got.Users)
+	}
+	rows := map[string]trafficUserRow{}
+	for _, row := range got.Users {
+		rows[row.UserKey+"|"+row.InboundTag] = row
+	}
+	if r := rows["subuser:su-1|reality-443"]; r.Up != 100 || r.Down != 200 {
+		t.Fatalf("su-1 reality row wrong: %v", r)
+	}
+	if r := rows["subuser:su-1|xhttp-443"]; r.Up != 10 || r.Down != 20 {
+		t.Fatalf("su-1 xhttp row wrong: %v (traffic must not merge into the first inbound)", r)
+	}
+	if r := rows["merged:ms-1|hy2-443"]; r.Up != 5 || r.Down != 6 {
+		t.Fatalf("ms-1 hy2 row wrong: %v", r)
+	}
+}
+
+// TestUserKeyForSingboxNameTagged: a suffixed sing-box metering name
+// maps back to the panel key with the exact tag; an unsuffixed name
+// still falls back to the first-inbound attribution.
+func TestUserKeyForSingboxNameTagged(t *testing.T) {
+	users := effectiveUsers(testRealityDoc().Users)
+	targets, err := vlessTargets(testRealityDoc(), "")
+	if err != nil {
+		t.Fatalf("vlessTargets: %v", err)
+	}
+	if key, tag := userKeyForSingboxName("u-sub-su-1@node#hy2-443", users, targets); key != "subuser:su-1" || tag != "hy2-443" {
+		t.Fatalf("tagged name = (%q, %q), want (subuser:su-1, hy2-443)", key, tag)
+	}
+	if key, tag := userKeyForSingboxName("u-sub-su-1@node", users, targets); key != "subuser:su-1" || tag != "reality-443" {
+		t.Fatalf("untagged name = (%q, %q), want (subuser:su-1, reality-443)", key, tag)
+	}
+	if key, tag := userKeyForSingboxName("u-sub-ghost@node#tuic-443", users, targets); key != "subuser:ghost" || tag != "tuic-443" {
+		t.Fatalf("unknown tagged name = (%q, %q), want (subuser:ghost, tuic-443)", key, tag)
+	}
+}
+
 // TestSpoolRoundTripAndPrune: spool save/load preserves windows at
 // mode 0600; windows older than 24 h are pruned.
 func TestSpoolRoundTripAndPrune(t *testing.T) {

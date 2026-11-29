@@ -22,13 +22,16 @@ import (
 // up / down / inbound_tag), inbounds, online, health.
 //
 //   - users rows are per (user, inbound_tag). Xray's user>>> counters
-//     are global per user, not per inbound, so a user assigned to
-//     several VLESS inbounds is attributed to the first assigned
-//     inbound in panel order (in practice the REALITY inbound: the
-//     XHTTP inbound is a server-only fallback that never appears in
-//     subscriptions, so it carries no client traffic). The per-inbound
-//     totals in `inbounds` come from inbound>>> counters and are
-//     exact; they are the authoritative per-inbound numbers.
+//     are global per user, not per inbound, so since 0.1.11 the
+//     renderer gives each (user, inbound) its own stats identity
+//     (base email + "#<tag>", statsEmail in client.go) and
+//     buildReport splits it back out — one row per (user, inbound),
+//     with the tag exact. Before 0.1.11 a user on several VLESS
+//     inbounds was attributed to the first assigned inbound in
+//     panel order; rows without a suffix still fall back to that.
+//     The per-inbound totals in `inbounds` come from inbound>>>
+//     counters and are exact; they are the authoritative
+//     per-inbound numbers.
 //   - online[].ips is empty in this slice: Xray stats do not carry
 //     IP addresses, and no data is ever fabricated — the panel
 //     treats an empty list as "unknown".
@@ -311,12 +314,20 @@ func (r *trafficReporter) buildReport(windowStart, windowEnd time.Time, delta st
 		if v[0] == 0 && v[1] == 0 {
 			continue
 		}
-		u, known := users[email]
-		key := userKeyForEmail(email)
-		tag := ""
+		// (0.1.11) The stats identity carries the inbound: split
+		// the "#<tag>" suffix back out and look the user up by base
+		// email, so one user on several inbounds reports one row
+		// per (user, inbound). No suffix (a counter the renderer
+		// never tagged) falls back to the first-inbound attribution
+		// below, as before.
+		base, tag, hasTag := splitStatsEmail(email)
+		u, known := users[base]
+		key := userKeyForEmail(base)
 		if known {
 			key = userKey(u)
-			tag = attributeInbound(u, targets)
+			if !hasTag {
+				tag = attributeInbound(u, targets)
+			}
 		}
 		rep.Users = append(rep.Users, trafficUserRow{
 			UserKey: key, Up: v[0], Down: v[1], InboundTag: tag,
@@ -346,18 +357,29 @@ func (r *trafficReporter) buildReport(windowStart, windowEnd time.Time, delta st
 // the panel user_key and the inbound_tag for its traffic row. The
 // name is the renderer's singboxUserName (email, else user ID), so
 // it is looked up in the snapshot by email first, then by user ID.
-// An unknown name still yields a row (derived key, no tag): the
-// traffic must survive, and the panel can still match it.
+// (0.1.11) The name carries a "#<tag>" suffix (the per-inbound
+// stats identity); it is split back out and the user is looked up
+// by base name. An unknown name still yields a row (derived key,
+// tag from the suffix when present): the traffic must survive, and
+// the panel can still match it. No suffix falls back to the
+// first-inbound attribution, as before.
 func userKeyForSingboxName(name string, users map[string]configUser, targets []vlessTarget) (string, string) {
-	if u, ok := users[name]; ok {
-		return userKey(u), attributeInbound(u, targets)
+	base, tag, hasTag := splitStatsEmail(name)
+	if u, ok := users[base]; ok {
+		if !hasTag {
+			tag = attributeInbound(u, targets)
+		}
+		return userKey(u), tag
 	}
 	for _, u := range users {
-		if u.UserID == name {
-			return userKey(u), attributeInbound(u, targets)
+		if u.UserID == base {
+			if !hasTag {
+				tag = attributeInbound(u, targets)
+			}
+			return userKey(u), tag
 		}
 	}
-	return userKeyForEmail(name), ""
+	return userKeyForEmail(base), tag
 }
 
 // attributeInbound picks the inbound_tag for one user's row: the

@@ -183,7 +183,9 @@ func TestRenderPerInboundAssignment(t *testing.T) {
 	for _, c := range clients {
 		emails[strMap(t, c)["email"].(string)] = true
 	}
-	if !emails["u-sub-su-1@node"] || !emails["u-sub-su-3@node"] {
+	// 0.1.11: rendered client emails carry the per-inbound stats
+	// identity (base + "#<tag>").
+	if !emails["u-sub-su-1@node#reality-443"] || !emails["u-sub-su-3@node#reality-443"] {
 		t.Fatalf("reality clients wrong: %v", emails)
 	}
 	xhttp := p.inboundByTag(t, "xhttp-443")
@@ -191,7 +193,7 @@ func TestRenderPerInboundAssignment(t *testing.T) {
 	if len(xclients) != 1 {
 		t.Fatalf("xhttp clients = %d, want 1 (u3 only)", len(xclients))
 	}
-	if strMap(t, xclients[0])["email"] != "u-sub-su-3@node" {
+	if strMap(t, xclients[0])["email"] != "u-sub-su-3@node#xhttp-443" {
 		t.Fatalf("xhttp client wrong: %v", xclients[0])
 	}
 	// Assignment also feeds the hot path: the per-inbound sets must
@@ -204,7 +206,8 @@ func TestRenderPerInboundAssignment(t *testing.T) {
 	if len(sets["reality-443"]) != 2 || len(sets["xhttp-443"]) != 1 {
 		t.Fatalf("byInboundSets = %v, want reality 2 / xhttp 1", sets)
 	}
-	if _, ok := sets["xhttp-443"]["u-sub-su-1@node"]; ok {
+	// 0.1.11: per-tag sets are keyed by the stats identity.
+	if _, ok := sets["xhttp-443"]["u-sub-su-1@node#xhttp-443"]; ok {
 		t.Fatalf("u1 must not be in the xhttp set")
 	}
 }
@@ -244,12 +247,14 @@ func TestApplyPerInboundMove(t *testing.T) {
 	if pid := sup.Status().PID; pid != pid1 {
 		t.Fatalf("inbound move restarted xray: %d -> %d", pid1, pid)
 	}
+	// 0.1.11: the removed/added identity is the per-inbound stats
+	// identity (base + "#<tag>").
 	if len(fake.removes) != 1 || fake.removes[0].tag != "reality-443" ||
-		len(fake.removes[0].emails) != 1 || fake.removes[0].emails[0] != "u-sub-su-1@node" {
+		len(fake.removes[0].emails) != 1 || fake.removes[0].emails[0] != "u-sub-su-1@node#reality-443" {
 		t.Fatalf("removes = %+v, want one remove from reality-443", fake.removes)
 	}
 	if len(fake.adds) != 1 || fake.adds[0].tag != "xhttp-443" ||
-		len(fake.adds[0].users) != 1 || fake.adds[0].users[0].Email != "u-sub-su-1@node" {
+		len(fake.adds[0].users) != 1 || fake.adds[0].users[0].Email != "u-sub-su-1@node#xhttp-443" {
 		t.Fatalf("adds = %+v, want one add to xhttp-443", fake.adds)
 	}
 }
@@ -328,8 +333,8 @@ func TestApplyStaleDiskDeleteRegression(t *testing.T) {
 		t.Fatalf("removes = %+v, want one remove per VLESS inbound (C must reach AlterInbound even though render==disk)", fake.removes)
 	}
 	for _, call := range fake.removes {
-		if len(call.emails) != 1 || call.emails[0] != "u-sub-su-3@node" {
-			t.Fatalf("remove call %s: emails=%v, want [u-sub-su-3@node]", call.tag, call.emails)
+		if len(call.emails) != 1 || call.emails[0] != "u-sub-su-3@node#"+call.tag {
+			t.Fatalf("remove call %s: emails=%v, want [u-sub-su-3@node#<tag>]", call.tag, call.emails)
 		}
 	}
 	if len(fake.adds) != 0 {

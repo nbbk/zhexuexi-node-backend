@@ -167,7 +167,9 @@ func TestRenderRealityInbound(t *testing.T) {
 		t.Fatalf("reality clients = %d, want 2", len(clients))
 	}
 	c0 := strMap(t, clients[0])
-	if c0["flow"] != "xtls-rprx-vision" || c0["email"] != "u-sub-su-1@node" ||
+	// 0.1.11: the rendered client email is the per-inbound stats
+	// identity (base + "#<tag>").
+	if c0["flow"] != "xtls-rprx-vision" || c0["email"] != "u-sub-su-1@node#reality-443" ||
 		c0["id"] != "11111111-2222-3333-4444-555555555555" {
 		t.Fatalf("reality client wrong: %v", c0)
 	}

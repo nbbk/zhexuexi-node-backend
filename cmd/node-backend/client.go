@@ -158,10 +158,42 @@ func userKey(u configUser) string {
 	return userKeyForEmail(u.Email)
 }
 
+// statsEmail is the metering identity of a user on one inbound
+// (agent 0.1.11): the base Xray email with "#<tag>" appended, so
+// Xray's user>>> counters (global per user, no inbound dimension)
+// become per (user, inbound) counters. The tag is part of the
+// identity, not of the user: the panel never sees it, buildReport
+// splits it back out (splitStatsEmail). An empty tag means "no
+// suffix" (the pre-0.1.11 shape, kept for paths that render without
+// an inbound context).
+func statsEmail(base, tag string) string {
+	if strings.TrimSpace(tag) == "" {
+		return base
+	}
+	return base + "#" + tag
+}
+
+// splitStatsEmail undoes statsEmail: ("u-sub-<id>@node#reality-443")
+// -> ("u-sub-<id>@node", "reality-443", true). The split is on the
+// LAST "#": base emails never contain one, and a tag is taken
+// verbatim. No "#" means no suffix (false).
+func splitStatsEmail(s string) (base, tag string, ok bool) {
+	i := strings.LastIndex(s, "#")
+	if i < 0 {
+		return s, "", false
+	}
+	return s[:i], s[i+1:], true
+}
+
 // userKeyForEmail derives the kind:id key from an Xray email. An
 // unrecognised email is returned as-is rather than dropped: the
 // traffic row must survive, and the panel can still match it.
+// (0.1.11: a stats identity may carry a "#<tag>" suffix; it is
+// stripped first, the key is derived from the base email.)
 func userKeyForEmail(email string) string {
+	if base, _, ok := splitStatsEmail(email); ok {
+		email = base
+	}
 	if rest, ok := strings.CutPrefix(email, "u-sub-"); ok {
 		if id, ok := strings.CutSuffix(rest, "@node"); ok {
 			return "subuser:" + id

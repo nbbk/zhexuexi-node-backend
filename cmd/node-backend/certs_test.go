@@ -331,9 +331,11 @@ func TestRenderTrojanInbound(t *testing.T) {
 	if len(clients) != 2 {
 		t.Fatalf("trojan clients = %d, want 2", len(clients))
 	}
+	// 0.1.11: the rendered trojan client email is the per-inbound
+	// stats identity (base + "#<tag>").
 	c0 = strMap(t, clients[0])
 	if c0["password"] != "11111111-2222-3333-4444-555555555555" ||
-		c0["email"] != "u-sub-su-1@node" {
+		c0["email"] != "u-sub-su-1@node#trojan-443" {
 		t.Fatalf("trojan client wrong: %v", c0)
 	}
 

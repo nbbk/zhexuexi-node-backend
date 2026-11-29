@@ -237,7 +237,10 @@ func vlessClients(users []configUser) []map[string]any {
 // vlessClientsForInbound is vlessClients filtered to one inbound:
 // a user with an empty inbounds field belongs everywhere; a user
 // with a list belongs only to the listed tags. An empty tag means
-// "no filtering" (the whole list, as before slice 4).
+// "no filtering" (the whole list, as before slice 4). The rendered
+// email is the per-inbound stats identity (0.1.11): base email +
+// "#<tag>", so Xray counts this user separately on each inbound
+// instead of merging all of their traffic under one user>>> counter.
 func vlessClientsForInbound(users []configUser, tag string) []map[string]any {
 	clients := []map[string]any{}
 	for _, u := range users {
@@ -249,7 +252,7 @@ func vlessClientsForInbound(users []configUser, tag string) []map[string]any {
 		}
 		clients = append(clients, map[string]any{
 			"id":    u.VLESSUUID,
-			"email": u.Email,
+			"email": statsEmail(u.Email, tag),
 		})
 	}
 	return clients

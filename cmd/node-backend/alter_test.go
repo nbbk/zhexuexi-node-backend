@@ -141,8 +141,13 @@ func TestUsersAndStructureFromRendered(t *testing.T) {
 	if len(byInbound) != 2 || len(byInbound["reality-443"]) != 2 || len(byInbound["xhttp-443"]) != 2 {
 		t.Fatalf("seeded per-inbound users = %v, want 2 users in each of reality-443 and xhttp-443", byInbound)
 	}
-	if byInbound["reality-443"]["u-sub-su-1@node"].VLESSUUID != "11111111-2222-3333-4444-555555555555" {
+	if byInbound["reality-443"]["u-sub-su-1@node#reality-443"].VLESSUUID != "11111111-2222-3333-4444-555555555555" {
 		t.Fatalf("seeded reality-443 users wrong: %v", byInbound["reality-443"])
+	}
+	// 0.1.11: the per-tag set is keyed by the rendered stats identity
+	// (base + "#<tag>"), while the merged set above stays base-keyed.
+	if byInbound["reality-443"]["u-sub-su-1@node#reality-443"].Email != "u-sub-su-1@node#reality-443" {
+		t.Fatalf("seeded reality-443 identity wrong: %v", byInbound["reality-443"])
 	}
 	noUsers := &nodeConfig{OK: true, NodeID: 1, ConfigVersion: 2, Inbounds: doc.Inbounds}
 	emptyData, _, _, _, err := renderXrayConfig(noUsers, 10085, "")
@@ -267,17 +272,19 @@ func TestApplyUsersOnlyHotPath(t *testing.T) {
 		t.Fatalf("alter calls: removes=%d adds=%d, want 2 and 2 (one per inbound)", len(fake.removes), len(fake.adds))
 	}
 	for _, call := range fake.removes {
-		if len(call.emails) != 1 || call.emails[0] != "u-merged-ms-1@node" {
-			t.Fatalf("remove call %s: emails=%v, want [u-merged-ms-1@node]", call.tag, call.emails)
+		// 0.1.11: the removed identity is the per-inbound stats
+		// identity (base + "#<tag>").
+		if len(call.emails) != 1 || call.emails[0] != "u-merged-ms-1@node#"+call.tag {
+			t.Fatalf("remove call %s: emails=%v, want [u-merged-ms-1@node#<tag>]", call.tag, call.emails)
 		}
 	}
 	for _, call := range fake.adds {
 		set := emailSet(call.users)
-		if !set["u-sub-su-3@node"] || !set["u-merged-ms-1@node"] || len(set) != 2 {
+		if !set["u-sub-su-3@node#"+call.tag] || !set["u-merged-ms-1@node#"+call.tag] || len(set) != 2 {
 			t.Fatalf("add call %s: users=%v, want u3 + rotated u2", call.tag, call.users)
 		}
 		for _, u := range call.users {
-			if u.Email == "u-merged-ms-1@node" && u.UUID != "99999999-8888-7777-6666-555555555555" {
+			if u.Email == "u-merged-ms-1@node#"+call.tag && u.UUID != "99999999-8888-7777-6666-555555555555" {
 				t.Fatalf("rotated user carries old uuid: %v", u)
 			}
 		}
@@ -451,17 +458,17 @@ func TestPull304RestartsStaleDiskResyncsUsers(t *testing.T) {
 		t.Fatalf("alter calls: removes=%d adds=%d, want 2 and 2", len(fake.removes), len(fake.adds))
 	}
 	for _, call := range fake.removes {
-		if len(call.emails) != 1 || call.emails[0] != "u-merged-ms-1@node" {
-			t.Fatalf("remove call %s: emails=%v, want [u-merged-ms-1@node] (rotation)", call.tag, call.emails)
+		if len(call.emails) != 1 || call.emails[0] != "u-merged-ms-1@node#"+call.tag {
+			t.Fatalf("remove call %s: emails=%v, want [u-merged-ms-1@node#<tag>] (rotation)", call.tag, call.emails)
 		}
 	}
 	for _, call := range fake.adds {
 		set := emailSet(call.users)
-		if !set["u-merged-ms-1@node"] || !set["u-sub-su-3@node"] || len(set) != 2 {
+		if !set["u-merged-ms-1@node#"+call.tag] || !set["u-sub-su-3@node#"+call.tag] || len(set) != 2 {
 			t.Fatalf("add call %s: users=%v, want rotated B + C", call.tag, call.users)
 		}
 		for _, u := range call.users {
-			if u.Email == "u-merged-ms-1@node" && u.UUID != "99999999-8888-7777-6666-555555555555" {
+			if u.Email == "u-merged-ms-1@node#"+call.tag && u.UUID != "99999999-8888-7777-6666-555555555555" {
 				t.Fatalf("rotated user carries old uuid: %v", u)
 			}
 		}

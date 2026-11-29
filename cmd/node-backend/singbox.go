@@ -116,7 +116,10 @@ func singboxUsers(users []configUser, tag string) []singboxUser {
 		if tag != "" && len(u.Inbounds) > 0 && !slicesContains(u.Inbounds, tag) {
 			continue
 		}
-		out = append(out, singboxUser{Name: singboxUserName(u), UUID: u.VLESSUUID})
+		// (0.1.11) The metering name is the per-inbound stats
+		// identity (base name + "#<tag>"), same as the Xray email:
+		// sing-box counts this user separately on each inbound.
+		out = append(out, singboxUser{Name: statsEmail(singboxUserName(u), tag), UUID: u.VLESSUUID})
 	}
 	return out
 }
