@@ -17,7 +17,7 @@ import (
 
 // Version is the agent version, sent to the panel as
 // X-Node-Backend-Version and printed by the version subcommand.
-const Version = "0.1.14"
+const Version = "0.1.15"
 
 func main() {
 	log.SetOutput(os.Stdout)
@@ -52,7 +52,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "")
 	fmt.Fprintln(os.Stderr, "  join --panel <url> --token <join_token> --node-id <id> [--insecure] [--config-dir DIR]")
 	fmt.Fprintln(os.Stderr, "  run [--config-dir DIR] [--state-dir DIR]")
-	fmt.Fprintln(os.Stderr, "      control API on 127.0.0.1:18081: GET /health, POST /reload, POST /restart-core")
+	fmt.Fprintln(os.Stderr, "      control API on 127.0.0.1:18081: GET /health, POST /reload, POST /restart-core, GET /logs")
 	fmt.Fprintln(os.Stderr, "  version")
 	_ = flag.CommandLine
 }

@@ -5,14 +5,16 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
 
 // controlServer is the loopback-only control API (build plan §6.3):
-// GET /health, POST /reload (pull now), POST /restart-core. It never
-// binds a non-loopback address: newControlServer refuses anything
-// whose host is not 127.0.0.1 or ::1.
+// GET /health, POST /reload (pull now), POST /restart-core, GET
+// /logs (0.1.15, goal-9 item ⑥: last 200 error lines per core).
+// It never binds a non-loopback address: newControlServer refuses
+// anything whose host is not 127.0.0.1 or ::1.
 // Slice 8 adds POST /relay-config: the panel hands this agent a rendered
 // realm config.toml (co-located relay+node) and the agent writes it and
 // restarts realm (see relay.go).
@@ -47,6 +49,7 @@ func newControlServer(addr string, sup *supervisor, sbSup *supervisor, reload fu
 	mux.HandleFunc("/reload", cs.handleReload)
 	mux.HandleFunc("/restart-core", cs.handleRestartCore)
 	mux.HandleFunc("/relay-config", cs.handleRelayConfig)
+	mux.HandleFunc("/logs", cs.handleLogs)
 	cs.srv = &http.Server{
 		Addr:         addr,
 		Handler:      mux,
@@ -216,6 +219,53 @@ func (c *controlServer) handleRelayConfig(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeControlJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleLogs GET /logs (0.1.15, goal-9 item ⑥): the core's last
+// error lines (?core=xray|sing-box, default xray; ?n=200, clamped
+// 1–200). Loopback only, like the rest of the control API; the
+// panel cannot reach it directly — it reads the same lines from
+// the 60 s traffic report instead. Only error lines are ever
+// buffered (see logbuffer.go); access logs never appear here.
+func (c *controlServer) handleLogs(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeControlJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	core := strings.TrimSpace(r.URL.Query().Get("core"))
+	if core == "" {
+		core = "xray"
+	}
+	var sup *supervisor
+	switch core {
+	case "xray":
+		sup = c.sup
+	case "sing-box":
+		if c.sbSup == nil {
+			writeControlJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "sing-box is not configured on this node"})
+			return
+		}
+		sup = c.sbSup
+	default:
+		writeControlJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "unknown core " + core})
+		return
+	}
+	n := logBufferMaxLines
+	if raw := strings.TrimSpace(r.URL.Query().Get("n")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil {
+			n = v
+		}
+	}
+	if n < 1 {
+		n = 1
+	}
+	if n > logBufferMaxLines {
+		n = logBufferMaxLines
+	}
+	lines := sup.LogLines(n)
+	writeControlJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "core": core, "lines": lines,
+	})
 }
 
 // isLoopbackAddr reports whether addr's host is a loopback IP.

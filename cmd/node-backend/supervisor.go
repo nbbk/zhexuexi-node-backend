@@ -35,6 +35,10 @@ type supervisor struct {
 	cmd      *exec.Cmd
 	running  bool
 	stopping bool
+	// logBuf keeps the core's last 200 error lines (0.1.15, goal-9
+	// item ⑥): startLocked tees stdout/stderr through a writer
+	// that feeds it, and GET /logs + the traffic report read it.
+	logBuf *ringLog
 	// watching reports whether a watch loop is alive. Start() must
 	// not spawn a second watch loop while one is alive (e.g. while
 	// it is backing off after quick exits): the live loop owns
@@ -70,6 +74,7 @@ func newCoreSupervisor(name, binaryPath, configPath string, argv ...string) *sup
 		quickExitWindow: 10 * time.Second,
 		maxQuickExits:   3,
 		backoffDelay:    60 * time.Second,
+		logBuf:          newRingLog(),
 	}
 }
 
@@ -104,8 +109,12 @@ func (s *supervisor) Start() error {
 func (s *supervisor) startLocked() error {
 	cmd := exec.Command(s.binaryPath, s.argv...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Stdout = log.Writer()
-	cmd.Stderr = log.Writer()
+	// Tee stdout/stderr to the agent log and to this core's error
+	// ring buffer (0.1.15, goal-9 item ⑥); only error-level lines
+	// are kept, access logs never enter the buffer.
+	w := newCoreLogWriter(log.Writer(), s.logBuf)
+	cmd.Stdout = w
+	cmd.Stderr = w
 	if err := cmd.Start(); err != nil {
 		s.lastErr = err.Error()
 		return fmt.Errorf("start %s %s: %w", s.name, s.binaryPath, err)
@@ -287,4 +296,13 @@ func (s *supervisor) IsRunning() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.running
+}
+
+// LogLines returns the core's last n buffered error lines, oldest
+// first (0.1.15, goal-9 item ⑥). n <= 0 returns all buffered lines.
+func (s *supervisor) LogLines(n int) []string {
+	if s.logBuf == nil {
+		return []string{}
+	}
+	return s.logBuf.Lines(n)
 }

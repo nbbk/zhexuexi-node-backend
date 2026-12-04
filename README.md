@@ -174,7 +174,12 @@ node-backend run [--config-dir DIR] [--state-dir DIR]
   `window_end`、`users[{user_key, up, down, inbound_tag}]`、
   `inbounds[{inbound_tag, up, down}]`、`online[{user_key, ips}]`、
   `health{agent_version, xray_version, xray_running,
-  xray_restarts, config_version, last_error, cpu_percent, mem_mb}`。
+  xray_restarts, config_version, last_error, cpu_percent, mem_mb,
+  xray_mem_mb, singbox_mem_mb, watchdog_restarts_xray,
+  watchdog_restarts_singbox, watchdog_alert,
+  logs{core: [error lines]}}`。新字段一律 omitempty：旧面板
+  忽略未知字段，所以 0.1.15 的上报对 1.4.74 面板照常可用，
+  展示与告警由面板 1.4.75 接。
   `user_key` 是面板的 `kind:id` 形式（配置里的 `user_id`，没有
   时从 email 映射：`u-sub-<id>@node`→`subuser:<id>`，
   `u-merged-<id>@node`→`merged:<id>`）。
@@ -196,6 +201,25 @@ node-backend run [--config-dir DIR] [--state-dir DIR]
   `mem_mb` 从 `/proc` 读（读不到发 0，不编数）。Xray 停掉时
   也照常上报（只有健康、无流量行），面板 60 秒内能看到
   `xray_running=false` 与最后一条错。
+
+### 内存看门狗与节点日志（0.1.15）
+
+- 看门狗：每 60 秒随拉配置周期读两个核心的 RSS（`/proc/<pid>/stat`
+  字段 24），单核心超总内存一定比例（`/proc/meminfo` MemTotal）
+  且连续 N 次超标才重启该核心；每核心 10 分钟内最多重启 1 次；
+  1 小时内重启 3 次后停手，改把 `watchdog_alert` 写进上报的
+  health（面板发 Telegram，agent 不直连 Telegram）。开关、
+  比例、次数由面板随节点配置下发（`watchdog_enabled` /
+  `watchdog_threshold_percent` / `watchdog_consecutive`），
+  没下发时默认开、35%、3 次；比例钳在 10–90、次数钳在 1–10；
+  改配置下次拉配置即生效，不用重启 agent。开关关了时看门狗
+  整个停工：不读内存、不重启、不告警；再打开后按原来的值
+  继续跑。冷却与 1 小时 3 次停手写死，不开放配置。
+- 节点日志：每核心 stdout/stderr 接各自的 200 行环形缓冲，
+  只留错误级行（Xray `[Error]`、sing-box `level=error`），
+  访问日志不进缓冲；回环接口 `GET /logs?core=xray|sing-box&n=200`
+  供本机调试，每 60 秒上报里每核心最多捎带最近 50 行错误日志
+  给面板（面板 1.4.75 落盘做节点页查看器）。
 
 ### 入站级指派（切片 4）
 

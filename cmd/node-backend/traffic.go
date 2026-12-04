@@ -71,18 +71,32 @@ type trafficOnlineRow struct {
 }
 
 // trafficHealth is the piggybacked health block.
+// Slice ⑧ (0.1.15, goal-9): the watchdog fields (xray_mem_mb /
+// singbox_mem_mb / watchdog_restarts_* / watchdog_alert) report the
+// cores' memory and watchdog restarts; the panel (1.4.75) shows
+// them and sends the Telegram for watchdog_alert. Slice ⑥ (0.1.15):
+// logs carries each core's recent error lines (capped at 50 per
+// core); the panel stores them for the node-page log viewer. New
+// fields are omitempty: an old panel ignores unknown fields anyway,
+// and a fresh agent reports nothing until it has measured anything.
 type trafficHealth struct {
-	AgentVersion    string  `json:"agent_version"`
-	XrayVersion     string  `json:"xray_version"`
-	XrayRunning     bool    `json:"xray_running"`
-	XrayRestarts    int     `json:"xray_restarts"`
-	SingboxVersion  string  `json:"singbox_version"`
-	SingboxRunning  bool    `json:"singbox_running"`
-	SingboxRestarts int     `json:"singbox_restarts"`
-	ConfigVersion   int     `json:"config_version"`
-	LastError       string  `json:"last_error"`
-	CPUPercent      float64 `json:"cpu_percent"`
-	MemMB           float64 `json:"mem_mb"`
+	AgentVersion            string              `json:"agent_version"`
+	XrayVersion             string              `json:"xray_version"`
+	XrayRunning             bool                `json:"xray_running"`
+	XrayRestarts            int                 `json:"xray_restarts"`
+	SingboxVersion          string              `json:"singbox_version"`
+	SingboxRunning          bool                `json:"singbox_running"`
+	SingboxRestarts         int                 `json:"singbox_restarts"`
+	ConfigVersion           int                 `json:"config_version"`
+	LastError               string              `json:"last_error"`
+	CPUPercent              float64             `json:"cpu_percent"`
+	MemMB                   float64             `json:"mem_mb"`
+	XrayMemMB               float64             `json:"xray_mem_mb,omitempty"`
+	SingboxMemMB            float64             `json:"singbox_mem_mb,omitempty"`
+	WatchdogRestartsXray    int                 `json:"watchdog_restarts_xray,omitempty"`
+	WatchdogRestartsSingbox int                 `json:"watchdog_restarts_singbox,omitempty"`
+	WatchdogAlert           string              `json:"watchdog_alert,omitempty"`
+	Logs                    map[string][]string `json:"logs,omitempty"`
 }
 
 // trafficReport is one POST /api/v1/node/traffic body. The panel
@@ -175,6 +189,9 @@ type trafficReporter struct {
 	windowStart time.Time
 	lastErr     string
 	cpuPrev     *cpuSample
+	// wd is the memory watchdog (0.1.15, goal-9 item ⑧), checked
+	// once per tick on the same 60 s cadence.
+	wd *watchdog
 }
 
 // newTrafficReporter builds a reporter. stats may be nil for the
@@ -186,6 +203,7 @@ func newTrafficReporter(cfg *Config, client *http.Client, sup *supervisor, sbSup
 	return &trafficReporter{
 		cfg: cfg, client: client, stats: stats, sup: sup, sbSup: sbSup, applier: applier,
 		windowStart: time.Now(),
+		wd:          newWatchdog(),
 	}
 }
 
@@ -207,6 +225,13 @@ func (r *trafficReporter) tick(now time.Time) error {
 	windowStart := r.windowStart
 	r.windowStart = now
 	r.mu.Unlock()
+
+	// Slice ⑧ (0.1.15): memory watchdog, same 60 s cadence. It
+	// runs before the window guard so a same-second tick never
+	// skips a watchdog cycle; it never fails the tick.
+	if r.wd != nil {
+		r.wd.check(now, r.watchdogSettings(), r.sup, r.sbSup)
+	}
 
 	// A tick in the same wall second as the window start would build
 	// a zero-length window (window_start == window_end in unix
@@ -435,7 +460,41 @@ func (r *trafficReporter) buildHealth() trafficHealth {
 	cpu, mem := r.sampleProc()
 	health.CPUPercent = cpu
 	health.MemMB = mem
+	// Slice ⑧ (0.1.15): watchdog state rides the same health
+	// block (panel 1.4.75 shows it and sends the Telegram for
+	// watchdog_alert). Slice ⑥: recent error lines piggyback,
+	// capped per core; a core with no error lines sends no key.
+	if r.wd != nil {
+		snap := r.wd.snapshot(time.Now())
+		health.XrayMemMB = snap.XrayMemMB
+		health.SingboxMemMB = snap.SingboxMemMB
+		health.WatchdogRestartsXray = snap.XrayRestarts
+		health.WatchdogRestartsSingbox = snap.SingboxRestarts
+		health.WatchdogAlert = snap.Alert
+	}
+	logs := map[string][]string{}
+	if lines := r.sup.LogLines(logPiggybackMaxLines); len(lines) > 0 {
+		logs["xray"] = lines
+	}
+	if r.sbSup != nil {
+		if lines := r.sbSup.LogLines(logPiggybackMaxLines); len(lines) > 0 {
+			logs["sing-box"] = lines
+		}
+	}
+	if len(logs) > 0 {
+		health.Logs = logs
+	}
 	return health
+}
+
+// watchdogSettings returns the effective watchdog tuning: the last
+// applied panel config, or the defaults when nothing was ever
+// applied (or the applier is nil in tests).
+func (r *trafficReporter) watchdogSettings() watchdogSettings {
+	if r.applier == nil {
+		return defaultWatchdogSettings()
+	}
+	return r.applier.watchdogSettings()
 }
 
 // postWithReplay posts spooled windows oldest-first, then rep. A
@@ -532,7 +591,15 @@ func round1(f float64) float64 {
 // readProcSelfStat parses /proc/self/stat: utime+stime (fields 14+15)
 // in clock ticks and rss (field 24) in pages.
 func readProcSelfStat() (ticks int64, rssPages int64, err error) {
-	data, err := os.ReadFile("/proc/self/stat")
+	return readProcStat(os.Getpid())
+}
+
+// readProcStat parses /proc/<pid>/stat: utime+stime (fields 14+15)
+// in clock ticks and rss (field 24) in pages. The watchdog reads
+// the cores through this; the agent reads itself through
+// readProcSelfStat above.
+func readProcStat(pid int) (ticks int64, rssPages int64, err error) {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
 		return 0, 0, err
 	}
@@ -546,7 +613,7 @@ func readProcSelfStat() (ticks int64, rssPages int64, err error) {
 	// fields[0] is state (field 3); utime is field 14 -> [11],
 	// stime field 15 -> [12], rss field 24 -> [21].
 	if len(fields) < 22 {
-		return 0, 0, fmt.Errorf("/proc/self/stat has %d fields, want >= 22", len(fields))
+		return 0, 0, fmt.Errorf("/proc/%d/stat has %d fields, want >= 22", pid, len(fields))
 	}
 	utime, err := strconv.ParseInt(fields[11], 10, 64)
 	if err != nil {
@@ -561,4 +628,40 @@ func readProcSelfStat() (ticks int64, rssPages int64, err error) {
 		return 0, 0, fmt.Errorf("parse rss: %w", err)
 	}
 	return utime + stime, rss, nil
+}
+
+// readProcRSSMB returns one process's resident memory in MiB
+// (watchdog input). Any read failure returns an error; callers
+// treat an unreadable process as "do not restart".
+func readProcRSSMB(pid int) (float64, error) {
+	_, rssPages, err := readProcStat(pid)
+	if err != nil {
+		return 0, err
+	}
+	return float64(rssPages) * float64(os.Getpagesize()) / (1024 * 1024), nil
+}
+
+// readTotalMemMB returns the machine's total memory in MiB from
+// /proc/meminfo (MemTotal, in kB). Any read failure returns an
+// error; the watchdog stays idle on an unknown total.
+func readTotalMemMB() (float64, error) {
+	data, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0, err
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if !strings.HasPrefix(line, "MemTotal:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			return 0, fmt.Errorf("malformed MemTotal line %q", line)
+		}
+		kb, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("parse MemTotal: %w", err)
+		}
+		return float64(kb) / 1024, nil
+	}
+	return 0, fmt.Errorf("MemTotal not found in /proc/meminfo")
 }

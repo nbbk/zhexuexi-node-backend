@@ -589,6 +589,97 @@ func TestHealthRestartsAndLastError(t *testing.T) {
 	}
 }
 
+// TestBuildReportWatchdogAndLogs: the health block carries the
+// watchdog readings and restart counts, and recent error lines
+// piggyback (capped per core); a quiet core sends no logs key, and
+// a switched-off watchdog reports nothing at all.
+func TestBuildReportWatchdogAndLogs(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &Config{
+		PanelURL: "http://example.com:11111", NodeID: 1,
+		XrayPath: "/usr/local/bin/xray", XrayConfigPath: filepath.Join(dir, "xray.json"),
+		APIPort: 10085, SpoolPath: filepath.Join(dir, "spool.json"),
+	}
+	bin := fakeBinary(t, "sleep 300")
+	sup := newSupervisor(bin, filepath.Join(dir, "xray.json"))
+	if err := sup.Start(); err != nil {
+		t.Fatalf("supervisor Start: %v", err)
+	}
+	defer sup.Stop()
+	waitFor(t, 5*time.Second, "xray to start", sup.IsRunning)
+	ap := newConfigApplier(cfg, sup, nil)
+	users := effectiveUsers(testRealityDoc().Users)
+	targets, err := vlessTargets(testRealityDoc(), "")
+	if err != nil {
+		t.Fatalf("vlessTargets: %v", err)
+	}
+	ap.setApplied(12, users, byInboundSets(users, targets), targets, "deadbeef")
+
+	rep := newTrafficReporter(cfg, nil, sup, nil, ap, nil)
+	delta := statsDelta{users: map[string][2]int64{}, inbounds: map[string][2]int64{}}
+	healthOf := func() map[string]any {
+		got := rep.buildReport(time.Unix(1799999400, 0), time.Unix(1799999460, 0), delta, users, targets)
+		data, err := json.Marshal(got)
+		if err != nil {
+			t.Fatalf("marshal report: %v", err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(data, &m); err != nil {
+			t.Fatalf("unmarshal report: %v", err)
+		}
+		return m["health"].(map[string]any)
+	}
+
+	// Scripted memory: 120MB, under the 350MB default threshold.
+	rep.wd.readTotal = func() (float64, error) { return 1000, nil }
+	rep.wd.readMem = func(pid int) (float64, error) { return 120, nil }
+	now := time.Now()
+	rep.wd.check(now, rep.watchdogSettings(), sup, nil)
+	sup.logBuf.Add("2026/12/04 [Error] xray boom")
+	health := healthOf()
+	if health["xray_mem_mb"] != float64(120) {
+		t.Fatalf("xray_mem_mb = %v, want 120", health["xray_mem_mb"])
+	}
+	logs, ok := health["logs"].(map[string]any)
+	if !ok {
+		t.Fatalf("health has no logs: %v", health)
+	}
+	xrayLines, ok := logs["xray"].([]any)
+	if !ok || len(xrayLines) != 1 || xrayLines[0] != "2026/12/04 [Error] xray boom" {
+		t.Fatalf("logs.xray = %v, want the one error line", logs["xray"])
+	}
+	if _, ok := health["watchdog_restarts_xray"]; ok {
+		t.Fatalf("watchdog_restarts_xray present with no watchdog restart: %v", health)
+	}
+
+	// 3 consecutive overs (400MB) restart the core once; the
+	// count rides the next report.
+	restarts := 0
+	rep.wd.restart = func(s *supervisor) error { restarts++; return nil }
+	rep.wd.readMem = func(pid int) (float64, error) { return 400, nil }
+	for i := 0; i < 3; i++ {
+		rep.wd.check(now.Add(time.Duration(i+1)*time.Minute), rep.watchdogSettings(), sup, nil)
+	}
+	if restarts != 1 {
+		t.Fatalf("watchdog restarts = %d, want 1", restarts)
+	}
+	health = healthOf()
+	if health["watchdog_restarts_xray"] != float64(1) {
+		t.Fatalf("watchdog_restarts_xray = %v, want 1", health["watchdog_restarts_xray"])
+	}
+
+	// Switch the watchdog off via a panel doc: no readings, no
+	// counts, no alert — even though memory is still over.
+	ap.applyWatchdogSettings(&nodeConfig{WatchdogEnabled: boolPtr(false)})
+	rep.wd.check(now.Add(10*time.Minute), rep.watchdogSettings(), sup, nil)
+	health = healthOf()
+	for _, key := range []string{"xray_mem_mb", "watchdog_restarts_xray", "watchdog_alert"} {
+		if _, ok := health[key]; ok {
+			t.Fatalf("health has %q while switched off: %v", key, health)
+		}
+	}
+}
+
 // TestSampleProc: /proc reads return a real RSS (>0 MB) and a
 // first-call CPU of 0 (no baseline yet).
 func TestSampleProc(t *testing.T) {

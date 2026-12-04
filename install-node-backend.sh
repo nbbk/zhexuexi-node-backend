@@ -19,7 +19,7 @@
 # self-check.
 set -euo pipefail
 
-VERSION="0.1.14"
+VERSION="0.1.15"
 XRAY_VERSION="26.11.9"
 SINGBOX_VERSION="1.14.4"
 REPO="nbbk/zhexuexi-node-backend"

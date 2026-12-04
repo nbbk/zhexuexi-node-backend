@@ -262,7 +262,20 @@ type nodeConfig struct {
 	Certs         []configCert        `json:"certs"`
 	Upstream      *configUpstream     `json:"upstream,omitempty"`
 	AgentUpgrade  *configAgentUpgrade `json:"agent_upgrade,omitempty"`
-	Error         string              `json:"error"`
+	// Watchdog tuning (agent 0.1.15, panel 1.4.75): the panel may
+	// send these with the node config. All three are pointers so
+	// "not sent" (an old panel, or never configured) is distinct
+	// from an explicit value and falls back to the defaults
+	// (enabled, 35% of total memory, 3 consecutive samples).
+	// Out-of-range values are clamped to the panel UI ranges
+	// (percent 10–90, count 1–10). They take effect on the next
+	// 60 s pull; the agent never needs a restart for a tuning
+	// change. The 10-minute cooldown and the "3 restarts in an
+	// hour, then stop and alert" rule are fixed and never sent.
+	WatchdogEnabled          *bool  `json:"watchdog_enabled,omitempty"`
+	WatchdogThresholdPercent *int   `json:"watchdog_threshold_percent,omitempty"`
+	WatchdogConsecutive      *int   `json:"watchdog_consecutive,omitempty"`
+	Error                    string `json:"error"`
 }
 
 // pullStatus describes the outcome of one config pull.

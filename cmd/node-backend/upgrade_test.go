@@ -216,14 +216,14 @@ func TestCheckCycleUpgradeFlow0114(t *testing.T) {
 		t.Fatal(err)
 	}
 	stateDir := filepath.Join(dir, "state")
-	binPath := writeFakeBinary(t, binDir, "node-backend", "0.1.13")
+	binPath := writeFakeBinary(t, binDir, "node-backend", "0.1.14")
 
-	// The "Release" serving the 0.1.15 fake binary. The target is
-	// 0.1.15 (newer than this test binary's compiled 0.1.14), so
+	// The "Release" serving the 0.1.16 fake binary. The target is
+	// 0.1.16 (newer than this test binary's compiled 0.1.15), so
 	// the upgrade path runs; the post-restart verification branch
 	// (Version == target) is covered by
 	// TestCheckCycleVerifyAndRollback0114 instead.
-	newBody := []byte(fakeBinaryScript("0.1.15"))
+	newBody := []byte(fakeBinaryScript("0.1.16"))
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
@@ -232,7 +232,7 @@ func TestCheckCycleUpgradeFlow0114(t *testing.T) {
 	defer srv.Close()
 
 	st := &State{
-		PendingTargetVersion: "0.1.15",
+		PendingTargetVersion: "0.1.16",
 		PendingAssets:        map[string]configAgentAsset{runtime.GOARCH: {URL: srv.URL + "/node-backend-amd64", SHA256: sha256Hex(newBody)}},
 	}
 	if err := saveState(stateDir, st); err != nil {
@@ -250,17 +250,17 @@ func TestCheckCycleUpgradeFlow0114(t *testing.T) {
 	if hits.Load() != 1 {
 		t.Errorf("download hits = %d, want 1", hits.Load())
 	}
-	if v, err := execBinaryVersion(binPath); err != nil || v != "0.1.15" {
-		t.Errorf("binary reports %q err=%v, want 0.1.15", v, err)
+	if v, err := execBinaryVersion(binPath); err != nil || v != "0.1.16" {
+		t.Errorf("binary reports %q err=%v, want 0.1.16", v, err)
 	}
-	if v, err := execBinaryVersion(binPath + ".bak"); err != nil || v != "0.1.13" {
-		t.Errorf(".bak reports %q err=%v, want 0.1.13", v, err)
+	if v, err := execBinaryVersion(binPath + ".bak"); err != nil || v != "0.1.14" {
+		t.Errorf(".bak reports %q err=%v, want 0.1.14", v, err)
 	}
 	st, err := loadState(stateDir)
 	if err != nil {
 		t.Fatalf("loadState: %v", err)
 	}
-	if st.PendingTargetVersion != "0.1.15" || st.PendingPreviousVersion != "0.1.13" {
+	if st.PendingTargetVersion != "0.1.16" || st.PendingPreviousVersion != "0.1.14" {
 		t.Errorf("pending after swap: %+v", st)
 	}
 	// Cycle 2 (the restart did not take effect — this process is
@@ -285,7 +285,7 @@ func TestCheckCycleSHAMismatchBackoff0114(t *testing.T) {
 		t.Fatal(err)
 	}
 	stateDir := filepath.Join(dir, "state")
-	binPath := writeFakeBinary(t, binDir, "node-backend", "0.1.13")
+	binPath := writeFakeBinary(t, binDir, "node-backend", "0.1.14")
 
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -295,8 +295,8 @@ func TestCheckCycleSHAMismatchBackoff0114(t *testing.T) {
 	defer srv.Close()
 
 	st := &State{
-		PendingTargetVersion: "0.1.15",
-		PendingAssets:        map[string]configAgentAsset{runtime.GOARCH: {URL: srv.URL, SHA256: sha256Hex([]byte(fakeBinaryScript("0.1.15")))}},
+		PendingTargetVersion: "0.1.16",
+		PendingAssets:        map[string]configAgentAsset{runtime.GOARCH: {URL: srv.URL, SHA256: sha256Hex([]byte(fakeBinaryScript("0.1.16")))}},
 	}
 	if err := saveState(stateDir, st); err != nil {
 		t.Fatalf("saveState: %v", err)
@@ -311,14 +311,14 @@ func TestCheckCycleSHAMismatchBackoff0114(t *testing.T) {
 	if *restarts != 0 {
 		t.Errorf("restarts = %d, want 0", *restarts)
 	}
-	if v, err := execBinaryVersion(binPath); err != nil || v != "0.1.13" {
-		t.Errorf("binary reports %q err=%v, want 0.1.13 (unchanged)", v, err)
+	if v, err := execBinaryVersion(binPath); err != nil || v != "0.1.14" {
+		t.Errorf("binary reports %q err=%v, want 0.1.14 (unchanged)", v, err)
 	}
 	st, err := loadState(stateDir)
 	if err != nil {
 		t.Fatalf("loadState: %v", err)
 	}
-	if st.PendingTargetVersion != "0.1.15" || st.PendingAttempts != 1 {
+	if st.PendingTargetVersion != "0.1.16" || st.PendingAttempts != 1 {
 		t.Errorf("pending after failure: %+v", st)
 	}
 	if want := now.Add(10 * time.Minute).Unix(); st.PendingNextRetryUnix != want {
@@ -340,7 +340,7 @@ func TestCheckCycleDowngrade0114(t *testing.T) {
 	stateDir := filepath.Join(dir, "state")
 	binPath := writeFakeBinary(t, dir, "node-backend", "0.1.13")
 	st := &State{
-		PendingTargetVersion: "0.1.13", // older than current 0.1.14
+		PendingTargetVersion: "0.1.13", // older than current 0.1.15
 		PendingAssets:        map[string]configAgentAsset{runtime.GOARCH: {URL: "https://example.invalid/x", SHA256: "ab"}},
 	}
 	if err := saveState(stateDir, st); err != nil {
@@ -374,9 +374,9 @@ func TestCheckCycleCooldown0114(t *testing.T) {
 	}))
 	defer srv.Close()
 	st := &State{
-		PendingTargetVersion: "0.1.14",
+		PendingTargetVersion: "0.1.16",
 		PendingAssets:        map[string]configAgentAsset{runtime.GOARCH: {URL: srv.URL, SHA256: sha256Hex([]byte("x"))}},
-		FailedVersion:        "0.1.14",
+		FailedVersion:        "0.1.16",
 		FailedAt:             now.Add(-time.Hour).UTC().Format(time.RFC3339), // failed 1 h ago
 	}
 	if err := saveState(stateDir, st); err != nil {
@@ -393,12 +393,12 @@ func TestCheckCycleCooldown0114(t *testing.T) {
 
 func TestCheckCycleVerifyAndRollback0114(t *testing.T) {
 	now := time.Date(2026, 11, 29, 23, 0, 0, 0, time.UTC)
-	// Success path: new binary 0.1.14, one good cycle clears pending.
+	// Success path: new binary 0.1.15, one good cycle clears pending.
 	t.Run("verify", func(t *testing.T) {
 		dir := t.TempDir()
 		stateDir := filepath.Join(dir, "state")
-		binPath := writeFakeBinary(t, dir, "node-backend", "0.1.14")
-		st := &State{PendingTargetVersion: "0.1.14", PendingPreviousVersion: "0.1.13"}
+		binPath := writeFakeBinary(t, dir, "node-backend", "0.1.15")
+		st := &State{PendingTargetVersion: "0.1.15", PendingPreviousVersion: "0.1.14"}
 		if err := saveState(stateDir, st); err != nil {
 			t.Fatalf("saveState: %v", err)
 		}
@@ -422,9 +422,9 @@ func TestCheckCycleVerifyAndRollback0114(t *testing.T) {
 	t.Run("rollback", func(t *testing.T) {
 		dir := t.TempDir()
 		stateDir := filepath.Join(dir, "state")
-		binPath := writeFakeBinary(t, dir, "node-backend", "0.1.14")
-		writeFakeBinary(t, dir, "node-backend.bak", "0.1.13")
-		st := &State{PendingTargetVersion: "0.1.14", PendingPreviousVersion: "0.1.13"}
+		binPath := writeFakeBinary(t, dir, "node-backend", "0.1.15")
+		writeFakeBinary(t, dir, "node-backend.bak", "0.1.14")
+		st := &State{PendingTargetVersion: "0.1.15", PendingPreviousVersion: "0.1.14"}
 		if err := saveState(stateDir, st); err != nil {
 			t.Fatalf("saveState: %v", err)
 		}
@@ -451,14 +451,14 @@ func TestCheckCycleVerifyAndRollback0114(t *testing.T) {
 		if *restarts != 1 {
 			t.Errorf("restarts = %d, want 1 (rollback restart)", *restarts)
 		}
-		if v, err := execBinaryVersion(binPath); err != nil || v != "0.1.13" {
-			t.Errorf("after rollback binary reports %q err=%v, want 0.1.13", v, err)
+		if v, err := execBinaryVersion(binPath); err != nil || v != "0.1.14" {
+			t.Errorf("after rollback binary reports %q err=%v, want 0.1.14", v, err)
 		}
 		st, err = loadState(stateDir)
 		if err != nil {
 			t.Fatalf("loadState: %v", err)
 		}
-		if st.PendingTargetVersion != "" || st.FailedVersion != "0.1.14" || st.FailedAt == "" {
+		if st.PendingTargetVersion != "" || st.FailedVersion != "0.1.15" || st.FailedAt == "" {
 			t.Errorf("state after rollback: %+v", st)
 		}
 		// The rolled-back version does not retry the failed

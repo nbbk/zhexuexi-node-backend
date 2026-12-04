@@ -110,12 +110,34 @@ type configApplier struct {
 	// lastErr is the last apply failure, cleared by a successful
 	// apply; it feeds the health block (slice 4).
 	lastErr string
+	// wdSettings is the effective watchdog tuning from the last
+	// applied panel config (0.1.15, goal-9 item ⑧); defaults
+	// until the first apply that carries the fields.
+	wdSettings watchdogSettings
 }
 
 // newConfigApplier builds an applier for cfg. sbSup may be nil (tests
 // and Xray-only nodes): sing-box is then not managed at all.
 func newConfigApplier(cfg *Config, sup *supervisor, sbSup *supervisor) *configApplier {
-	return &configApplier{cfg: cfg, sup: sup, sbSup: sbSup}
+	return &configApplier{cfg: cfg, sup: sup, sbSup: sbSup, wdSettings: defaultWatchdogSettings()}
+}
+
+// watchdogSettings returns the effective watchdog tuning from the
+// last applied panel config (defaults before the first apply).
+func (a *configApplier) watchdogSettings() watchdogSettings {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.wdSettings
+}
+
+// applyWatchdogSettings records the effective watchdog tuning from
+// a pulled config. It runs on every pull, even when the config
+// render fails — tuning is independent of the rendered cores.
+func (a *configApplier) applyWatchdogSettings(nc *nodeConfig) {
+	s := effectiveWatchdogSettings(nc)
+	a.mu.Lock()
+	a.wdSettings = s
+	a.mu.Unlock()
 }
 
 // appliedVersion is the panel config version currently applied to Xray
@@ -546,6 +568,9 @@ func (a *configApplier) apply(nc *nodeConfig) error {
 	if nc == nil {
 		return nil
 	}
+	// Watchdog tuning first: it applies even when the render
+	// below fails, and takes effect on the next 60 s tick.
+	a.applyWatchdogSettings(nc)
 	if err := a.applyInner(nc); err != nil {
 		a.noteError(err)
 		return err

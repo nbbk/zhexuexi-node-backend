@@ -186,6 +186,75 @@ func TestControlReloadStartsStopped(t *testing.T) {
 	waitFor(t, 5*time.Second, "xray to start via reload", sup.IsRunning)
 }
 
+// TestControlLogs: GET /logs returns the core's buffered error
+// lines (oldest first), honours ?n, and rejects unknown cores;
+// sing-box without a supervisor is a 400.
+func TestControlLogs(t *testing.T) {
+	_, addr, sup, _ := testControl(t)
+	sup.logBuf.Add("2026/12/04 [Error] first boom")
+	sup.logBuf.Add("2026/12/04 [Error] second boom")
+	code, m := getJSON(t, "http://"+addr+"/logs")
+	if code != http.StatusOK || m["ok"] != true || m["core"] != "xray" {
+		t.Fatalf("logs status = %d body %v, want 200 ok xray", code, m)
+	}
+	lines, ok := m["lines"].([]any)
+	if !ok || len(lines) != 2 || lines[0] != "2026/12/04 [Error] first boom" || lines[1] != "2026/12/04 [Error] second boom" {
+		t.Fatalf("logs lines = %v, want both error lines in order", m["lines"])
+	}
+	code, m = getJSON(t, "http://"+addr+"/logs?n=1")
+	if code != http.StatusOK {
+		t.Fatalf("logs?n=1 status = %d, want 200", code)
+	}
+	if lines, ok := m["lines"].([]any); !ok || len(lines) != 1 || lines[0] != "2026/12/04 [Error] second boom" {
+		t.Fatalf("logs?n=1 lines = %v, want only the last line", m["lines"])
+	}
+	code, _ = getJSON(t, "http://"+addr+"/logs?core=bogus")
+	if code != http.StatusBadRequest {
+		t.Fatalf("logs?core=bogus status = %d, want 400", code)
+	}
+	code, _ = getJSON(t, "http://"+addr+"/logs?core=sing-box")
+	if code != http.StatusBadRequest {
+		t.Fatalf("logs?core=sing-box status = %d, want 400 (no sing-box here)", code)
+	}
+	code, _ = postEmpty(t, "http://"+addr+"/logs")
+	if code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /logs status = %d, want 405", code)
+	}
+}
+
+// TestControlLogsEndToEnd: a core that prints an [Error] line and a
+// [Warning] line lands only the error line in /logs — the
+// supervisor's stdout wiring and the filter together.
+func TestControlLogsEndToEnd(t *testing.T) {
+	bin := fakeBinary(t, "echo '2026/12/04 [Error] boom'; echo '2026/12/04 [Warning] meh'; sleep 300")
+	sup := newSupervisor(bin, filepath.Join(t.TempDir(), "xray.json"))
+	if err := sup.Start(); err != nil {
+		t.Fatalf("supervisor Start: %v", err)
+	}
+	t.Cleanup(sup.Stop)
+	waitFor(t, 5*time.Second, "xray to start", sup.IsRunning)
+	cs, err := newControlServer("127.0.0.1:0", sup, nil, func() error { return nil }, func() int { return 0 }, nil)
+	if err != nil {
+		t.Fatalf("newControlServer: %v", err)
+	}
+	addr, err := cs.Start()
+	if err != nil {
+		t.Fatalf("control Start: %v", err)
+	}
+	t.Cleanup(cs.Stop)
+	waitFor(t, 5*time.Second, "error line to reach the buffer", func() bool {
+		return sup.logBuf.Len() == 1
+	})
+	code, m := getJSON(t, "http://"+addr+"/logs")
+	if code != http.StatusOK {
+		t.Fatalf("logs status = %d, want 200", code)
+	}
+	lines, ok := m["lines"].([]any)
+	if !ok || len(lines) != 1 || lines[0] != "2026/12/04 [Error] boom" {
+		t.Fatalf("logs lines = %v, want only the [Error] line", m["lines"])
+	}
+}
+
 // TestControlMethodNotAllowed: GET on a POST endpoint is 405.
 func TestControlMethodNotAllowed(t *testing.T) {
 	_, addr, _, _ := testControl(t)
