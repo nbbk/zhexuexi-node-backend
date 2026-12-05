@@ -97,6 +97,14 @@ type trafficHealth struct {
 	WatchdogRestartsSingbox int                 `json:"watchdog_restarts_singbox,omitempty"`
 	WatchdogAlert           string              `json:"watchdog_alert,omitempty"`
 	Logs                    map[string][]string `json:"logs,omitempty"`
+	// IPv6 is this node's global unicast IPv6 address (0.1.16,
+	// goal-9 item ③, scheme A), so the panel knows the address
+	// for v6 subscription links. A node without IPv6 sends no
+	// key at all. The panel side must add this field first
+	// (1.4.76): the panel's decodeJSON rejects unknown fields,
+	// so a 0.1.16 agent must only be released after the panel
+	// accepts ipv6 — see 016-changes.md.
+	IPv6 string `json:"ipv6,omitempty"`
 }
 
 // trafficReport is one POST /api/v1/node/traffic body. The panel
@@ -192,6 +200,10 @@ type trafficReporter struct {
 	// wd is the memory watchdog (0.1.15, goal-9 item ⑧), checked
 	// once per tick on the same 60 s cadence.
 	wd *watchdog
+	// detectIPv6 reports the node's global unicast IPv6 address
+	// (0.1.16, goal-9 item ③); production uses
+	// detectGlobalIPv6, tests override it.
+	detectIPv6 func() string
 }
 
 // newTrafficReporter builds a reporter. stats may be nil for the
@@ -204,6 +216,7 @@ func newTrafficReporter(cfg *Config, client *http.Client, sup *supervisor, sbSup
 		cfg: cfg, client: client, stats: stats, sup: sup, sbSup: sbSup, applier: applier,
 		windowStart: time.Now(),
 		wd:          newWatchdog(),
+		detectIPv6:  detectGlobalIPv6,
 	}
 }
 
@@ -460,6 +473,12 @@ func (r *trafficReporter) buildHealth() trafficHealth {
 	cpu, mem := r.sampleProc()
 	health.CPUPercent = cpu
 	health.MemMB = mem
+	// Slice ③ (0.1.16): the node's global unicast IPv6, when it
+	// has one (detectIPv6 is stubbed in tests; production
+	// enumerates the interfaces fresh on every report).
+	if r.detectIPv6 != nil {
+		health.IPv6 = r.detectIPv6()
+	}
 	// Slice ⑧ (0.1.15): watchdog state rides the same health
 	// block (panel 1.4.75 shows it and sends the Telegram for
 	// watchdog_alert). Slice ⑥: recent error lines piggyback,

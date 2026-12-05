@@ -15,7 +15,10 @@ package main
 //   - target > current: download the binary for this arch, verify
 //     its SHA-256 (mismatch = stop, old binary untouched), swap it
 //     in (old binary kept as .bak), verify the new file prints
-//     "node-backend <target>", then restart via systemctl.
+//     "node-backend <target>", then restart into it: under systemd
+//     the agent exits with code 42 and systemd's Restart=
+//     on-failure restarts the unit (see defaultRestartSelf for
+//     why no detached systemctl child is used anymore).
 //   - after the restart the new process must complete one
 //     successful pull + cores-running cycle within 180 s (3 pull
 //     cycles), otherwise it rolls back to the .bak binary.
@@ -107,23 +110,73 @@ func newSelfUpgrader(stateDir string, stopCores func()) *selfUpgrader {
 	}
 }
 
-// defaultRestartSelf restarts the node-backend systemd service and
-// exits 0. The restart is issued detached (setsid) so it survives
-// this process exiting; exit 0 (not 1) so systemd's
-// Restart=on-failure does not also restart the service — a clean
-// exit must never be restarted (a deleted node exits 0 the same
-// way and must stay down).
+// defaultRestartSelf restarts the node-backend systemd service
+// into the swapped binary.
+//
+// Mechanism (agent 0.1.16, goal-9): exit with a distinctive
+// non-zero code and let systemd restart the unit. The unit is
+// Restart=on-failure (RestartSec 10s), so any non-zero exit
+// restarts it — including on nodes whose unit file predates this
+// version, because the restart contract lives in the exit code,
+// not in a unit-file change. No detached systemctl child is
+// needed, and none would survive anyway: a child spawned with
+// setsid stays in the service cgroup and is killed when systemd
+// stops the service, which is exactly the 0.1.14/0.1.15 failure
+// (the restart never ran, the service stayed dead, exit 0 meant
+// "do not restart").
+//
+// Why not the two alternatives:
+//   - unit Restart=always: it would restart the agent after a
+//     clean exit 0 too, so a node the panel deleted (which exits
+//     0 on purpose and must stay down) would come back on its
+//     own. It also would not reach the existing fleet at all:
+//     the unit file is only written by install-node-backend.sh
+//     at install time, and a self-upgrade never re-runs it.
+//   - systemd-run to escape the cgroup: it works, but adds a
+//     transient unit and a race between the transient restart
+//     and the service stop, for no benefit — systemd already
+//     restarts the unit on a non-zero exit.
+//
+// Exit code 42 is chosen to be distinguishable from a crash
+// (exit 1) in the journal. The unit also lists it in
+// RestartForceExitStatus for fresh installs, so the contract is
+// explicit even if Restart= is ever changed. A deleted node
+// still exits 0 and stays down (run.go actionDeleted).
+//
+// When the agent is not running under systemd (manual run, a
+// container without systemd), the exit-code path would just kill
+// the process, so it falls back to the old detached systemctl
+// restart; if that cannot even start, the error is returned and
+// the agent keeps running the old image (the upgrade records a
+// failure with backoff, same as before).
+const upgradeRestartExitCode = 42
+
+// osExit is os.Exit, overrideable in tests.
+var osExit = os.Exit
+
+// runningUnderSystemd reports whether this process runs as a
+// systemd service. systemd sets INVOCATION_ID for every service
+// process; a manual run or a non-systemd container never has it.
+func runningUnderSystemd() bool {
+	return os.Getenv("INVOCATION_ID") != ""
+}
+
 func defaultRestartSelf(stopCores func()) func() error {
 	return func() error {
 		if stopCores != nil {
 			stopCores()
+		}
+		if runningUnderSystemd() {
+			log.Printf("self-upgrade: exiting with code %d so systemd restarts the service into the new binary", upgradeRestartExitCode)
+			osExit(upgradeRestartExitCode)
+			return nil
 		}
 		cmd := exec.Command("systemctl", "restart", "node-backend.service")
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		if err := cmd.Start(); err != nil {
 			return fmt.Errorf("systemctl restart node-backend.service: %w", err)
 		}
-		os.Exit(0)
+		osExit(0)
 		return nil
 	}
 }

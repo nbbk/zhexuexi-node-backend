@@ -1283,3 +1283,30 @@ func itoa(n int) string {
 	}
 	return string(b[i:])
 }
+
+// TestInboundListenIPv6016: the listen address the panel sends
+// down is passed through verbatim (0.1.16, goal-9 item ③,
+// scheme A). "::" means dual-stack (Xray and sing-box both
+// listen on v4 and v6); empty still defaults to 0.0.0.0; an
+// invalid address is a hard error (fail closed).
+func TestInboundListenIPv6016(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", "0.0.0.0"},
+		{"::", "::"},
+		{"0.0.0.0", "0.0.0.0"},
+		{"127.0.0.1", "127.0.0.1"},
+		{"2602:f988:211:4ad::766", "2602:f988:211:4ad::766"},
+	}
+	for _, c := range cases {
+		got, err := inboundListen(configInbound{Listen: c.in})
+		if err != nil || got != c.want {
+			t.Errorf("inboundListen(%q) = %q, %v, want %q, nil", c.in, got, err, c.want)
+		}
+	}
+	if _, err := inboundListen(configInbound{Listen: "not-an-ip"}); err == nil {
+		t.Errorf("inboundListen(not-an-ip) = no error, want fail closed")
+	}
+}

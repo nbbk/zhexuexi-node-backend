@@ -738,3 +738,51 @@ func TestLoadConfigSpoolDefault(t *testing.T) {
 		t.Fatalf("explicit spool path lost: %q", cfg2.SpoolPath)
 	}
 }
+
+// TestBuildHealthIPv6_016: the health block carries the node's
+// global unicast IPv6 when it has one (0.1.16, goal-9 item ③,
+// scheme A), and omits the ipv6 key entirely when it has none
+// (e.g. 9929, which has no IPv6).
+func TestBuildHealthIPv6_016(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &Config{
+		XrayPath: fakeBinary(t, "if [ \"$2\" = \"-test\" ]; then exit 0; fi\nsleep 300"), XrayConfigPath: filepath.Join(dir, "xray.json"),
+		APIPort: 10085, ControlAddr: "127.0.0.1:0",
+		SpoolPath: filepath.Join(dir, "spool.json"),
+	}
+	sup := newSupervisor(cfg.XrayPath, cfg.XrayConfigPath)
+	ap := newConfigApplier(cfg, sup, nil)
+	defer sup.Stop()
+	if err := sup.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	waitFor(t, 5*time.Second, "xray to start", sup.IsRunning)
+	rep := newTrafficReporter(cfg, nil, sup, nil, ap, nil)
+
+	rep.detectIPv6 = func() string { return "2602:f988:211:4ad::766" }
+	h := rep.buildHealth()
+	if h.IPv6 != "2602:f988:211:4ad::766" {
+		t.Errorf("health ipv6 = %q, want 2602:f988:211:4ad::766", h.IPv6)
+	}
+	data, err := json.Marshal(h)
+	if err != nil {
+		t.Fatalf("marshal health: %v", err)
+	}
+	if !strings.Contains(string(data), `"ipv6":"2602:f988:211:4ad::766"`) {
+		t.Errorf("health JSON missing ipv6 key: %s", data)
+	}
+
+	// No IPv6: the key is absent (omitempty), never fabricated.
+	rep.detectIPv6 = func() string { return "" }
+	h = rep.buildHealth()
+	if h.IPv6 != "" {
+		t.Errorf("health ipv6 = %q, want empty", h.IPv6)
+	}
+	data, err = json.Marshal(h)
+	if err != nil {
+		t.Fatalf("marshal health: %v", err)
+	}
+	if strings.Contains(string(data), `"ipv6"`) {
+		t.Errorf("health JSON must not contain ipv6 when the node has none: %s", data)
+	}
+}

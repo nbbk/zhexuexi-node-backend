@@ -19,7 +19,7 @@
 # self-check.
 set -euo pipefail
 
-VERSION="0.1.15"
+VERSION="0.1.16"
 XRAY_VERSION="26.11.9"
 SINGBOX_VERSION="1.14.4"
 REPO="nbbk/zhexuexi-node-backend"
@@ -163,8 +163,16 @@ fi
 
 if [ "$DRY_RUN" = "1" ]; then
   echo "[dry-run] prerequisite check: curl, unzip, tar, systemd (systemctl + PID 1 is systemd)"
+  echo "[dry-run] prerequisite check: port hopping needs nft or iptables (at least one)"
   echo "[dry-run] package manager detected: ${PKG_MGR:-none (apt-get/dnf/yum/apk not found)}"
   echo "[dry-run] systemd: $([ "$SYSTEMD_OK" = "1" ] && echo "present" || echo "MISSING (install would stop: this installer needs a system running systemd)")"
+  if command -v nft >/dev/null 2>&1 || command -v iptables >/dev/null 2>&1; then
+    echo "[dry-run] prerequisite check: firewall tool present ($(command -v nft >/dev/null 2>&1 && echo nft || echo iptables))"
+  elif [ -n "$PKG_MGR" ]; then
+    echo "[dry-run] prerequisite check: nft/iptables missing, would auto-install nftables with: $(install_cmd "nftables")"
+  else
+    echo "[dry-run] prerequisite check: nft/iptables missing, no package manager detected (install would stop and print the install commands)"
+  fi
   for tool in curl unzip tar; do
     if command -v "$tool" >/dev/null 2>&1; then
       echo "[dry-run] prerequisite check: $tool present"
@@ -213,6 +221,28 @@ else
     fi
   fi
   echo "prerequisites OK: curl, unzip, tar, systemd"
+  # Port hopping (agent 0.1.16, goal-9 item ②) needs nft or
+  # iptables to build the DNAT rules. At least one must be
+  # present; missing both is a hard stop like the other
+  # prerequisites (the agent still serves 443 without them, but
+  # the install confirms the tools up front instead of failing
+  # silently on the first config that carries hop_ports).
+  if ! command -v nft >/dev/null 2>&1 && ! command -v iptables >/dev/null 2>&1; then
+    echo "prerequisite missing: nft/iptables — trying to install nftables automatically"
+    if install_pkg "nftables" && command -v nft >/dev/null 2>&1; then
+      echo "installed nftables, continuing"
+    elif install_pkg "iptables" && command -v iptables >/dev/null 2>&1; then
+      echo "installed iptables, continuing"
+    else
+      echo "ERROR: could not install a firewall tool (nft or iptables), stopping before changing anything." >&2
+      echo "Install one of them with your package manager, then re-run the installer:" >&2
+      echo "  $(install_cmd "nftables")" >&2
+      echo "  $(install_cmd "iptables")" >&2
+      [ -z "$PKG_MGR" ] && echo "No package manager (apt-get/dnf/yum/apk) was detected on this system; use your own package manager to install the tools above." >&2
+      exit 1
+    fi
+  fi
+  echo "firewall tool OK: $(command -v nft >/dev/null 2>&1 && echo nft || echo iptables)"
 fi
 
 # 1. Obtain the binary: prefer the GitHub Release, fall back to building

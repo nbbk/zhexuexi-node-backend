@@ -9,7 +9,14 @@ ExecStart=/usr/local/bin/node-backend run
 Restart=on-failure
 RestartSec=10s
 # The agent exits 0 on its own when the panel deletes the node;
-# Restart=on-failure does not restart a clean exit.
+# Restart=on-failure does not restart a clean exit. A self-upgrade
+# restart exits 42 (upgradeRestartExitCode, agent 0.1.16) so
+# systemd restarts the unit into the swapped binary; the code is
+# listed here so the contract holds even if Restart= is ever
+# changed. The old unit (without this line) already restarts on
+# exit 42 through Restart=on-failure, so existing nodes need no
+# unit change for the 0.1.16 self-upgrade to work.
+RestartForceExitStatus=42
 
 [Install]
 WantedBy=multi-user.target

@@ -176,10 +176,13 @@ node-backend run [--config-dir DIR] [--state-dir DIR]
   `health{agent_version, xray_version, xray_running,
   xray_restarts, config_version, last_error, cpu_percent, mem_mb,
   xray_mem_mb, singbox_mem_mb, watchdog_restarts_xray,
-  watchdog_restarts_singbox, watchdog_alert,
-  logs{core: [error lines]}}`。新字段一律 omitempty：旧面板
-  忽略未知字段，所以 0.1.15 的上报对 1.4.74 面板照常可用，
-  展示与告警由面板 1.4.75 接。
+  watchdog_restarts_singbox, watchdog_alert, ipv6,
+  logs{core: [error lines]}}`。新字段一律 omitempty，但**不要
+  假设旧面板会忽略未知字段**：面板的 decodeJSON 是全局
+  DisallowUnknownFields，0.1.15 的新字段曾被 1.4.74 面板以 400
+  拒掉（1.4.75 补了字段才恢复）。所以上报加新字段的前提是
+  面板侧已合入对应字段：`ipv6` 须面板 1.4.76 先合入，0.1.16
+  发版前两边要核对。展示与告警由面板 1.4.75 接。
   `user_key` 是面板的 `kind:id` 形式（配置里的 `user_id`，没有
   时从 email 映射：`u-sub-<id>@node`→`subuser:<id>`，
   `u-merged-<id>@node`→`merged:<id>`）。
@@ -221,6 +224,50 @@ node-backend run [--config-dir DIR] [--state-dir DIR]
   供本机调试，每 60 秒上报里每核心最多捎带最近 50 行错误日志
   给面板（面板 1.4.75 落盘做节点页查看器）。
 
+### 端口跳跃与 IPv6 上报（0.1.16，九项优化 ②③）
+
+- 端口跳跃：面板随节点配置下发 `hop_ports`（字符串
+  `"20000-30000"`，全局默认＋入站级覆盖，入站级优先、空值回
+  落全局、全局也空＝不跳跃）。只给已启用的 HY2／TUIC 入站建
+  DNAT 规则（UDP 段内端口 → 主端口，443 本身不变），其他协议
+  永不建；sing-box 渲染不动（仍单端口）。每次配置成功应用后
+  agent 幂等重建规则：有 nft 时用 `nft`（整表 `node-backend-hop`
+  先删后写，`prerouting` 链 `redirect to :<port>`），无 nft 时
+  用 `iptables`（专用链 `NODE-BACKEND-HOP`，`REDIRECT
+  --to-ports`）；无规则时只清旧状态。跳跃段覆盖任一已启用入站
+  端口、或两段重叠时，相关入站被拒收（只记日志、不让整次应用
+  失败）；防火墙失败只进 `health.last_error`，主端口照常工作。
+  重启后由首次全量拉取重新应用，不依赖 iptables-persistent。
+  安装时 `install-node-backend.sh` 确认 nft 或 iptables 至少
+  有一个（缺了先自动装 nftables，再缺 iptables，装不上则停
+  下并打印安装命令）。订阅链接里跳跃段以 `?hop_ports=` 参数
+  下发（面板侧渲染）。
+- IPv6 上报：每 60 秒上报的 health 带 `ipv6`（本机全球单播
+  IPv6，omitempty；无 v6 的机器不发该字段）。探测是每次上报
+  时枚举网卡（只取 up 且非回环接口）挑第一个全球单播 v6
+  （排序后取首，确定性）；回环、链路本地、组播、ULA
+  （fc00::/7）、文档地址（2001:db8::/32）、IPv4 一律不报。
+  监听复用现有 `inboundListen`：面板下发 `listen "::"` 时
+  原样返回（双栈），Xray 与 sing-box 共用，agent 侧不另加大改。
+
+### 自升级重启修法（0.1.16，修 0.1.15 线上故障）
+
+- 故障：0.1.14 的 `defaultRestartSelf` 用 setsid 起 detached
+  的 `systemctl restart` 后立刻 `os.Exit(0)`；子进程还留在服
+  务 cgroup 里，停服务时被一起杀掉，重启从没跑起来；unit 又是
+  `Restart=on-failure`，exit 0 不重启。2026-12-05 凌晨三台节
+  点都死过约 5 分钟，靠手动 `systemctl start` 救回。
+- 修法：systemd 下直接 `os.Exit(42)`，由 `Restart=on-failure`
+  把服务拉起来（新二进制已换好）。42 是与崩溃（exit 1）可区
+  分的退出码，新装 unit 里 `RestartForceExitStatus=42` 作显
+  式契约；旧 unit 没有这行也能工作（on-failure 对任何非零退
+  出都重启），所以现网节点不用换 unit。删节点仍 exit 0、 stays
+  down，不被重启。非 systemd 环境回落旧的 detached systemctl
+  restart，起不来则返回错误、agent 继续跑旧镜像并按 backoff
+  记失败。没选 `Restart=always`（会复活已删除的节点，且 unit
+  只在安装时写盘、现网升级换不到）；没选 `systemd-run`（多
+  一个 transient unit 与服务停止的竞态，无谓的外部依赖）。
+
 ### 入站级指派（切片 4）
 
 - 节点配置下发时每个用户可带 `inbounds` 字段（该用户被指派的
@@ -255,6 +302,8 @@ cmd/node-backend/    agent 源码（只用标准库，无第三方依赖）
   alter.go           用户差量与 AlterInbound（`xray api adu`／`rmu`）
   stats.go           QueryStats 读取与窗口增量计算（`xray api statsquery`）
   traffic.go         流量上报、本地 spool、健康块、/proc 采样
+  hop.go             端口跳跃 DNAT 规则（nft/iptables 幂等重建，0.1.16）
+  ipv6.go            本机全球单播 IPv6 探测（0.1.16）
   supervisor.go      Xray 子进程监管（拉起、看护、重启、退避）
   control.go         回环控制接口（/health、/reload、/restart-core）
   main_test.go       测试（httptest 桩面板，含 mTLS 端到端）

@@ -114,12 +114,17 @@ type configApplier struct {
 	// applied panel config (0.1.15, goal-9 item ⑧); defaults
 	// until the first apply that carries the fields.
 	wdSettings watchdogSettings
+	// hopRun drives the firewall for port hopping (0.1.16,
+	// goal-9 item ②); production uses defaultHopRunner, tests
+	// override it. Nil means no hopping support (applyHopRules
+	// is skipped).
+	hopRun *hopRunner
 }
 
 // newConfigApplier builds an applier for cfg. sbSup may be nil (tests
 // and Xray-only nodes): sing-box is then not managed at all.
 func newConfigApplier(cfg *Config, sup *supervisor, sbSup *supervisor) *configApplier {
-	return &configApplier{cfg: cfg, sup: sup, sbSup: sbSup, wdSettings: defaultWatchdogSettings()}
+	return &configApplier{cfg: cfg, sup: sup, sbSup: sbSup, wdSettings: defaultWatchdogSettings(), hopRun: defaultHopRunner()}
 }
 
 // watchdogSettings returns the effective watchdog tuning from the
@@ -576,6 +581,36 @@ func (a *configApplier) apply(nc *nodeConfig) error {
 		return err
 	}
 	a.clearError()
+	// Port hopping (0.1.16, goal-9 item ②): rebuild the DNAT
+	// rules for the new config, idempotently. A firewall failure
+	// is logged and surfaced in health.last_error, but never
+	// fails the apply: the main ports keep working, only the
+	// fallback range is missing.
+	if err := a.applyHopRules(nc); err != nil {
+		a.noteError(err)
+	}
+	return nil
+}
+
+// applyHopRules derives the wanted DNAT rules from nc and rebuilds
+// the firewall state for them. With no rules it clears any stale
+// state (e.g. hop_ports removed from the panel). Refused inbounds
+// (bad range, conflict, overlap) are logged and skipped; the rest
+// still apply.
+func (a *configApplier) applyHopRules(nc *nodeConfig) error {
+	rules, errs := desiredHopRules(nc)
+	for _, err := range errs {
+		log.Printf("port hopping: %v (rule skipped)", err)
+	}
+	if a.hopRun == nil {
+		return nil
+	}
+	if err := applyHopRules(a.hopRun, rules); err != nil {
+		return fmt.Errorf("apply hop rules: %w", err)
+	}
+	if len(rules) > 0 {
+		log.Printf("port hopping: %d rule(s) applied", len(rules))
+	}
 	return nil
 }
 

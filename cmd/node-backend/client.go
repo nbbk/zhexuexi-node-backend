@@ -55,7 +55,18 @@ type configInbound struct {
 	UpstreamPort     int    `json:"upstream_port,omitempty"`
 	UpstreamUsername string `json:"upstream_username,omitempty"`
 	UpstreamPassword string `json:"upstream_password,omitempty"`
-	Enabled          bool   `json:"enabled"`
+	// HopPorts is the UDP port-hopping range for this inbound
+	// (agent 0.1.16, goal-9 item ②, panel 1.4.76): "20000-30000".
+	// Empty means fall back to the document-level default; empty
+	// there too means no hopping for this inbound. Only HY2/TUIC
+	// inbounds get DNAT rules; other protocols ignore the field.
+	// The range must not cover any enabled inbound's own port
+	// (the panel validates this too; the agent is the second
+	// guard). sing-box rendering is untouched (still a single
+	// Port); the range is realised by firewall DNAT, applied on
+	// every successful config apply.
+	HopPorts string `json:"hop_ports,omitempty"`
+	Enabled  bool   `json:"enabled"`
 }
 
 // configUser is one user from GET /api/v1/node/config. VLESSUUID is
@@ -272,10 +283,15 @@ type nodeConfig struct {
 	// 60 s pull; the agent never needs a restart for a tuning
 	// change. The 10-minute cooldown and the "3 restarts in an
 	// hour, then stop and alert" rule are fixed and never sent.
-	WatchdogEnabled          *bool  `json:"watchdog_enabled,omitempty"`
-	WatchdogThresholdPercent *int   `json:"watchdog_threshold_percent,omitempty"`
-	WatchdogConsecutive      *int   `json:"watchdog_consecutive,omitempty"`
-	Error                    string `json:"error"`
+	WatchdogEnabled          *bool `json:"watchdog_enabled,omitempty"`
+	WatchdogThresholdPercent *int  `json:"watchdog_threshold_percent,omitempty"`
+	WatchdogConsecutive      *int  `json:"watchdog_consecutive,omitempty"`
+	// HopPorts is the document-level default port-hopping range
+	// (agent 0.1.16, goal-9 item ②, panel 1.4.76): "20000-30000".
+	// A per-inbound hop_ports overrides it; empty everywhere
+	// means no hopping. Only HY2/TUIC inbounds get DNAT rules.
+	HopPorts string `json:"hop_ports,omitempty"`
+	Error    string `json:"error"`
 }
 
 // pullStatus describes the outcome of one config pull.
