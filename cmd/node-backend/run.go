@@ -620,11 +620,12 @@ func (a *configApplier) applyHopRules(nc *nodeConfig) error {
 //   - structure same as applied, and the per-inbound user sets all
 //     match: ensure Xray is running, record the version, return
 //     (no restart, no AlterInbound call — nothing changed);
-//   - structure same, user sets differ (add/remove/rotate, or a
-//     user moved between inbounds): hot-apply the per-inbound delta
-//     via AlterInbound, then write the rendered config to disk so
-//     disk and running state agree; on AlterInbound failure (or
-//     when Xray is not running) fall back to the full path;
+//   - structure same, user sets differ (add/remove/rotate, a
+//     per-inbound flow change (0.1.17), or a user moved between
+//     inbounds): hot-apply the per-inbound delta via AlterInbound,
+//     then write the rendered config to disk so disk and running
+//     state agree; on AlterInbound failure (or when Xray is not
+//     running) fall back to the full path;
 //   - anything else changed — or a certificate used by an Xray TLS
 //     inbound changed on disk (slice 7 renewal, invisible to the
 //     structure SHA because the rendered config references the

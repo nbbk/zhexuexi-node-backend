@@ -63,12 +63,18 @@ type userDiff struct {
 }
 
 // diffUsers compares the applied set (old) with the new panel set.
+// A UUID change under the same email is a rotation (remove + add).
+// A flow change under the same email is also a rotation (0.1.17):
+// the running Xray only learns the new flow when the user is
+// re-added with it, so a flow-only config change must not diff
+// empty — before 0.1.17 it did, and the applier took the change as
+// a no-op (panel 1.4.96 backfill never reached xray.json).
 func diffUsers(old, new map[string]configUser) userDiff {
 	var d userDiff
 	for email, nu := range new {
 		if ou, ok := old[email]; !ok {
 			d.added = append(d.added, nu)
-		} else if ou.VLESSUUID != nu.VLESSUUID {
+		} else if ou.VLESSUUID != nu.VLESSUUID || ou.Flow != nu.Flow {
 			d.removed = append(d.removed, email)
 			d.rotated = append(d.rotated, nu)
 		}
@@ -82,14 +88,18 @@ func diffUsers(old, new map[string]configUser) userDiff {
 }
 
 // usersEqual reports whether two effective user sets are identical
-// (same emails, same UUIDs).
+// (same emails, same UUIDs, same per-inbound flow). Flow is part of
+// the identity here (0.1.17): the sets compared are always per-tag
+// sets from byInboundSets or from the disk parser, where Flow is
+// the inbound's flow, so a flow-only change makes the sets unequal
+// and the applier hot-applies it instead of returning early.
 func usersEqual(a, b map[string]configUser) bool {
 	if len(a) != len(b) {
 		return false
 	}
 	for email, ua := range a {
 		ub, ok := b[email]
-		if !ok || ub.VLESSUUID != ua.VLESSUUID {
+		if !ok || ub.VLESSUUID != ua.VLESSUUID || ub.Flow != ua.Flow {
 			return false
 		}
 	}
@@ -272,7 +282,10 @@ func (c *cliAlterClient) RemoveUsers(ctx context.Context, serverAddr string, tar
 // "#<tag>") and the values carry that identity in Email, so the
 // sets compare like-for-like with the disk-parsed sets (whose keys
 // are the rendered emails) and hot-apply adds/removes the right
-// identity on each inbound.
+// identity on each inbound. Each value also carries the target's
+// Flow (0.1.17): flow is per inbound, and the apply comparison
+// (usersEqual) must see a flow-only change, or the applier would
+// treat it as a no-op.
 func byInboundSets(users map[string]configUser, targets []vlessTarget) map[string]map[string]configUser {
 	out := map[string]map[string]configUser{}
 	for _, t := range targets {
@@ -281,6 +294,7 @@ func byInboundSets(users map[string]configUser, targets []vlessTarget) map[strin
 			if len(u.Inbounds) == 0 || slicesContains(u.Inbounds, t.Tag) {
 				id := statsEmail(email, t.Tag)
 				u.Email = id
+				u.Flow = t.Flow
 				set[id] = u
 			}
 		}
@@ -290,7 +304,8 @@ func byInboundSets(users map[string]configUser, targets []vlessTarget) map[strin
 }
 
 // byInboundSetsEqual reports whether two per-inbound user sets agree
-// on every tag in tags (same emails, same UUIDs per inbound).
+// on every tag in tags (same emails, same UUIDs, same flow per
+// inbound — a flow-only change is a difference, 0.1.17).
 func byInboundSetsEqual(a, b map[string]map[string]configUser, tags []string) bool {
 	for _, tag := range tags {
 		if !usersEqual(a[tag], b[tag]) {
@@ -407,6 +422,18 @@ func usersAndStructureFromRendered(data []byte) (map[string]configUser, map[stri
 			if email == "" || id == "" {
 				continue
 			}
+			// (0.1.17) The per-tag set also carries each client's
+			// flow: flow is per inbound, and the apply comparison
+			// must see a flow-only change (a disk file a hotfix
+			// gave a flow converges with a panel doc carrying the
+			// same flow, instead of diffing empty either way).
+			// The merged set below stays flow-free on purpose: it
+			// is keyed by base email and one user may carry
+			// different flows on different inbounds, so a single
+			// flow value there would be meaningless. The merged
+			// set only feeds traffic attribution (snapshot),
+			// which never reads Flow.
+			flow, _ := m["flow"].(string)
 			// (0.1.11) The rendered email is the per-inbound stats
 			// identity (base + "#<tag>"): the per-tag set keeps it
 			// verbatim as key and value, so diffs compare
@@ -415,11 +442,11 @@ func usersAndStructureFromRendered(data []byte) (map[string]configUser, map[stri
 			// stays base-keyed like the fresh-apply path's
 			// effectiveUsers map; traffic attribution splits the
 			// suffix back out in buildReport.
-			u := configUser{Email: email, VLESSUUID: id}
+			u := configUser{Email: email, VLESSUUID: id, Flow: flow}
 			if base, _, ok := splitStatsEmail(email); ok {
 				users[base] = configUser{Email: base, VLESSUUID: id}
 			} else {
-				users[email] = u
+				users[email] = configUser{Email: email, VLESSUUID: id}
 			}
 			set[email] = u
 		}

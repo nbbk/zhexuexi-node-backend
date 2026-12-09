@@ -73,6 +73,12 @@ type configInbound struct {
 // this user's UUID on this node; Email is the Xray user>>> stats key.
 // Inbounds (slice 4) is the per-inbound assignment: the tags of the
 // inbounds this user may use. Missing or empty means all inbounds.
+// Flow (agent 0.1.17) is the per-inbound VLESS flow, annotated by
+// byInboundSets from the inbound's target and by the disk parser
+// from the rendered client — it is never sent by the panel on a
+// user, and it is compared per inbound tag, never on the merged
+// base-keyed set (one user may carry different flows on different
+// inbounds). json:"-" keeps it out of every JSON encoding.
 type configUser struct {
 	UserID    string   `json:"user_id"`
 	Kind      string   `json:"kind"`
@@ -82,6 +88,7 @@ type configUser struct {
 	VLESSUUID string   `json:"vless_uuid"`
 	Disabled  bool     `json:"disabled"`
 	Inbounds  []string `json:"inbounds,omitempty"`
+	Flow      string   `json:"-"`
 }
 
 // configCert is one panel-issued certificate from GET

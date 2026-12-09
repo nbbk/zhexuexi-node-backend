@@ -83,6 +83,52 @@ func TestDiffUsers(t *testing.T) {
 	}
 }
 
+// TestDiffUsersFlowChangeIsRotation (0.1.17): a flow-only change
+// under the same email is a rotation, not a no-op — before 0.1.17
+// diffUsers ignored flow and the applier skipped the change
+// entirely (panel 1.4.96 backfill never reached xray.json).
+func TestDiffUsersFlowChangeIsRotation(t *testing.T) {
+	old := map[string]configUser{
+		"a@node": {Email: "a@node", VLESSUUID: "11111111-2222-3333-4444-555555555555", Flow: ""},
+	}
+	new := map[string]configUser{
+		"a@node": {Email: "a@node", VLESSUUID: "11111111-2222-3333-4444-555555555555", Flow: "xtls-rprx-vision"},
+	}
+	d := diffUsers(old, new)
+	if len(d.rotated) != 1 || d.rotated[0].Email != "a@node" || d.rotated[0].Flow != "xtls-rprx-vision" {
+		t.Fatalf("rotated = %v, want [a@node with new flow]", d.rotated)
+	}
+	if len(d.removed) != 1 || d.removed[0] != "a@node" {
+		t.Fatalf("removed = %v, want [a@node]", d.removed)
+	}
+	if len(d.added) != 0 {
+		t.Fatalf("added = %v, want none", d.added)
+	}
+	if !usersEqual(old, old) {
+		t.Fatalf("identical sets must compare equal")
+	}
+	if usersEqual(old, new) {
+		t.Fatalf("sets differing only by flow compared equal")
+	}
+}
+
+// TestByInboundSetsCarriesTargetFlow (0.1.17): each per-tag set
+// carries its inbound's flow so the apply comparison sees it.
+func TestByInboundSetsCarriesTargetFlow(t *testing.T) {
+	doc := testRealityDoc()
+	targets, err := vlessTargets(doc, "")
+	if err != nil {
+		t.Fatalf("vlessTargets: %v", err)
+	}
+	sets := byInboundSets(effectiveUsers(doc.Users), targets)
+	if sets["reality-443"]["u-sub-su-1@node#reality-443"].Flow != "xtls-rprx-vision" {
+		t.Fatalf("reality set flow wrong: %v", sets["reality-443"])
+	}
+	if sets["xhttp-443"]["u-sub-su-1@node#xhttp-443"].Flow != "" {
+		t.Fatalf("xhttp set must carry no flow: %v", sets["xhttp-443"])
+	}
+}
+
 // TestEffectiveUsers: disabled users and users without a UUID never
 // reach Xray (same filter as vlessClients).
 func TestEffectiveUsers(t *testing.T) {
@@ -174,6 +220,56 @@ func TestUsersAndStructureFromRendered(t *testing.T) {
 	}
 	if structure2 == structure {
 		t.Fatalf("port change did not change the structure sha")
+	}
+}
+
+// TestUsersAndStructureFromRenderedFlow (0.1.17): the disk parser
+// carries each client's flow into the per-tag sets (but not into
+// the merged base-keyed set), and a flow-only change does not move
+// the structure SHA — flow is a user-set property, not structure.
+func TestUsersAndStructureFromRenderedFlow(t *testing.T) {
+	doc := testRealityDoc()
+	data, _, _, _, err := renderXrayConfig(doc, 10085, "")
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	users, byInbound, structure, err := usersAndStructureFromRendered(data)
+	if err != nil {
+		t.Fatalf("seed parse: %v", err)
+	}
+	if byInbound["reality-443"]["u-sub-su-1@node#reality-443"].Flow != "xtls-rprx-vision" {
+		t.Fatalf("seeded reality flow wrong: %v", byInbound["reality-443"])
+	}
+	if byInbound["xhttp-443"]["u-sub-su-1@node#xhttp-443"].Flow != "" {
+		t.Fatalf("seeded xhttp flow wrong: %v", byInbound["xhttp-443"])
+	}
+	// The merged base-keyed set stays flow-free: one user may carry
+	// different flows on different inbounds.
+	if users["u-sub-su-1@node"].Flow != "" {
+		t.Fatalf("merged set must not carry a flow: %v", users["u-sub-su-1@node"])
+	}
+	noFlowDoc := testRealityDoc()
+	noFlowDoc.Inbounds[0].Flow = ""
+	noFlowData, _, _, _, err := renderXrayConfig(noFlowDoc, 10085, "")
+	if err != nil {
+		t.Fatalf("render without flow: %v", err)
+	}
+	noFlowStructure, err := structureSHA(noFlowData)
+	if err != nil {
+		t.Fatalf("structure sha: %v", err)
+	}
+	if noFlowStructure != structure {
+		t.Fatalf("flow-only change moved the structure sha: %s vs %s", noFlowStructure, structure)
+	}
+	_, noFlowByInbound, _, err := usersAndStructureFromRendered(noFlowData)
+	if err != nil {
+		t.Fatalf("seed parse without flow: %v", err)
+	}
+	if byInboundSetsEqual(byInbound, noFlowByInbound, []string{"reality-443", "xhttp-443"}) {
+		t.Fatalf("per-tag sets with different flows compared equal")
+	}
+	if !byInboundSetsEqual(byInbound, byInbound, []string{"reality-443", "xhttp-443"}) {
+		t.Fatalf("identical per-tag sets must compare equal")
 	}
 }
 
@@ -302,6 +398,139 @@ func TestApplyUsersOnlyHotPath(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestApplyFlowOnlyChangeHotPath (0.1.17): the panel 1.4.96
+// backfill scenario — same users, same ports, only the reality
+// inbound's flow changed (empty -> xtls-rprx-vision). The change
+// must hot-apply (rotate that inbound's users with the new flow),
+// keep the Xray PID, and write the new render to disk. Before
+// 0.1.17 the applier took this as a no-op and the B link kept
+// failing.
+func TestApplyFlowOnlyChangeHotPath(t *testing.T) {
+	xrayBin := realXrayBin(t)
+	dir := t.TempDir()
+	cfg := &Config{
+		XrayPath: xrayBin, XrayConfigPath: filepath.Join(dir, "xray.json"),
+		APIPort: 10088, ControlAddr: "127.0.0.1:0",
+	}
+	sup := newSupervisor(xrayBin, cfg.XrayConfigPath)
+	ap := newConfigApplier(cfg, sup, nil)
+	fake := &fakeAlter{}
+	ap.alter = fake
+	defer sup.Stop()
+
+	// v2: the 1.4.95 state — the panel stored an empty flow for the
+	// reality inbound, so the rendered clients carry no flow.
+	doc := testRealXrayDoc(10088, 24446, 28446)
+	doc.Inbounds[0].Flow = ""
+	if err := ap.apply(doc); err != nil {
+		t.Fatalf("apply #1: %v", err)
+	}
+	waitFor(t, 5*time.Second, "xray to start", sup.IsRunning)
+	pid1 := sup.Status().PID
+	before, err := os.ReadFile(cfg.XrayConfigPath)
+	if err != nil {
+		t.Fatalf("read xray.json: %v", err)
+	}
+	if strings.Contains(string(before), `"flow"`) {
+		t.Fatalf("v2 render must not carry a flow:\n%s", string(before))
+	}
+
+	// v3: the 1.4.96 backfill — only the reality inbound's flow
+	// changed.
+	doc3 := testRealXrayDoc(10088, 24446, 28446)
+	doc3.ConfigVersion = 3
+	if err := ap.apply(doc3); err != nil {
+		t.Fatalf("apply #2 (flow only): %v", err)
+	}
+	if pid := sup.Status().PID; pid != pid1 {
+		t.Fatalf("flow-only change restarted xray: %d -> %d", pid1, pid)
+	}
+	// Only reality-443's users rotate: remove + re-add with the new
+	// flow. xhttp-443 (flowless in both docs) gets no calls.
+	if len(fake.removes) != 1 || len(fake.adds) != 1 {
+		t.Fatalf("alter calls: removes=%d adds=%d, want 1 and 1 (reality-443 only)", len(fake.removes), len(fake.adds))
+	}
+	if fake.removes[0].tag != "reality-443" || len(fake.removes[0].emails) != 2 {
+		t.Fatalf("remove call: %+v, want reality-443 with both users", fake.removes[0])
+	}
+	if fake.adds[0].tag != "reality-443" || len(fake.adds[0].users) != 2 {
+		t.Fatalf("add call: %+v, want reality-443 with both users", fake.adds[0])
+	}
+	for _, u := range fake.adds[0].users {
+		if u.Flow != "xtls-rprx-vision" {
+			t.Fatalf("re-added user flow = %q, want xtls-rprx-vision", u.Flow)
+		}
+	}
+	after, err := os.ReadFile(cfg.XrayConfigPath)
+	if err != nil {
+		t.Fatalf("read xray.json after: %v", err)
+	}
+	if string(before) == string(after) {
+		t.Fatalf("flow-only change left xray.json untouched; the 0.1.16 blind spot")
+	}
+	if !strings.Contains(string(after), `"flow": "xtls-rprx-vision"`) {
+		t.Fatalf("xray.json after hot apply lacks the vision flow:\n%s", string(after))
+	}
+	want, _, _, _, err := renderXrayConfig(doc3, 10088, "")
+	if err != nil {
+		t.Fatalf("render doc3: %v", err)
+	}
+	if string(after) != string(want) {
+		t.Fatalf("xray.json after hot apply is not the fresh render of the new config")
+	}
+	if ap.appliedVersion() != 3 {
+		t.Fatalf("applied version = %d, want 3", ap.appliedVersion())
+	}
+}
+
+// TestApplyFlowOnDiskConverges (0.1.17): the manual-hotfix
+// scenario — the disk xray.json already carries the vision flow
+// (edited by hand on the node) and the panel doc carries the same
+// flow. The apply must converge silently: no AlterInbound calls,
+// no rewrite, and the disk file keeps its flow (never reverted).
+func TestApplyFlowOnDiskConverges(t *testing.T) {
+	bin := fakeBinary(t, "sleep 300")
+	dir := t.TempDir()
+	cfg := &Config{
+		XrayPath: bin, XrayConfigPath: filepath.Join(dir, "xray.json"),
+		APIPort: 10085, ControlAddr: "127.0.0.1:0",
+	}
+	sup := newSupervisor(bin, cfg.XrayConfigPath)
+	ap := newConfigApplier(cfg, sup, nil)
+	fake := &fakeAlter{}
+	ap.alter = fake
+	defer sup.Stop()
+
+	doc := testRealityDoc()
+	data, _, _, _, err := renderXrayConfig(doc, 10085, "")
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	if err := os.WriteFile(cfg.XrayConfigPath, data, 0o600); err != nil {
+		t.Fatalf("write disk config: %v", err)
+	}
+	if err := ap.apply(doc); err != nil {
+		t.Fatalf("apply converged doc: %v", err)
+	}
+	waitFor(t, 5*time.Second, "xray to start", sup.IsRunning)
+	if len(fake.removes) != 0 || len(fake.adds) != 0 {
+		t.Fatalf("converged apply made alter calls: removes=%d adds=%d, want none", len(fake.removes), len(fake.adds))
+	}
+	after, err := os.ReadFile(cfg.XrayConfigPath)
+	if err != nil {
+		t.Fatalf("read xray.json: %v", err)
+	}
+	if string(after) != string(data) {
+		t.Fatalf("converged apply rewrote xray.json; disk must be left alone")
+	}
+	if !strings.Contains(string(after), `"flow": "xtls-rprx-vision"`) {
+		t.Fatalf("disk xray.json lost the vision flow:\n%s", string(after))
+	}
+	if ap.appliedVersion() != doc.ConfigVersion {
+		t.Fatalf("applied version = %d, want %d", ap.appliedVersion(), doc.ConfigVersion)
 	}
 }
 
