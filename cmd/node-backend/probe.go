@@ -3,14 +3,17 @@
 // Runs inside the existing 60 s health-check tick (traffic
 // reporter), once per distinct upstream per round, two short
 // connections each — no new timers, no new polling, no resident
-// load. Results feed health.upstream_caps (see egress.go) and
-// the auto egress mode: an upstream only gets IPv6 traffic when
-// the probe has actually seen it serve IPv6.
+// load. Results feed the report-top-level upstream_caps (see
+// egress.go) and the auto egress mode: an upstream only gets
+// IPv6 traffic when the probe has actually seen it serve IPv6.
 //
 //   - IPv6: TCP CONNECT through the upstream SOCKS5 to a known
-//     IPv6 literal (Cloudflare DNS). No TLS is spoken; a CONNECT
-//     success proves the v6 path. Any failure (dial, auth,
-//     CONNECT refused, timeout) = no IPv6.
+//     IPv6 literal (Cloudflare DNS), then a TLS handshake with
+//     it. A CONNECT success alone does not prove the path —
+//     the real upstream accepts the CONNECT and resets on the
+//     first bytes (2026-12-10), so only a completed handshake
+//     proves the v6 data plane. Any failure (dial, auth,
+//     CONNECT refused, reset, handshake failure, timeout) = no IPv6.
 //   - UDP: UDP ASSOCIATE to the upstream, then one DNS query
 //     (to 8.8.8.8:53) sent through the relay address the upstream
 //     returns — after the same rewrite the UDP relay applies
@@ -26,6 +29,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"time"
@@ -33,9 +37,9 @@ import (
 
 // probeIPv6Target is the IPv6 destination the v6 probe CONNECTs
 // to through the upstream (Cloudflare DNS, IPv6 literal — the
-// probe needs a target that is only reachable over IPv6, and no
-// TLS is spoken: a TCP CONNECT success proves the path). The
-// probe never contacts it directly, only via the upstream.
+// probe needs a target that is only reachable over IPv6) and
+// then completes a TLS handshake with. The probe never contacts
+// it directly, only via the upstream.
 const probeIPv6Target = "2606:4700:4700::1111"
 
 // probeIPv6Port is the CONNECT port for the v6 probe.
@@ -70,8 +74,14 @@ func probeUpstream(u *configUpstream) upstreamCap {
 	return cap
 }
 
-// probeUpstreamIPv6 reports whether a TCP CONNECT to an IPv6
-// literal succeeds through the upstream.
+// probeUpstreamIPv6 reports whether the IPv6 data plane works
+// through the upstream: TCP CONNECT to an IPv6 literal, then a
+// completed TLS handshake with it. A CONNECT success alone is
+// NOT enough — the real upstream accepts the CONNECT and then
+// resets on the first bytes (2026-12-10, fake upstream's
+// resetOnData case); only a completed handshake proves the
+// path carries data. Any failure (dial, auth, CONNECT refused,
+// reset, handshake failure, timeout) = no IPv6.
 func probeUpstreamIPv6(u *configUpstream) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	defer cancel()
@@ -83,6 +93,23 @@ func probeUpstreamIPv6(u *configUpstream) bool {
 	if _, err := socks5Request(conn, 0x01, probeIPv6Target, probeIPv6Port); err != nil {
 		return false
 	}
+	// Data-plane check: complete a TLS handshake with the target
+	// (Cloudflare DNS over TLS, SNI one.one.one.one). The probe
+	// only needs the handshake to complete — the certificate is
+	// never validated (InsecureSkipVerify), so a cert problem
+	// cannot masquerade as a broken v6 path. The handshake runs
+	// under the same probeTimeout context.
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+	tlsConn := tls.Client(conn, &tls.Config{
+		ServerName:         "one.one.one.one",
+		InsecureSkipVerify: true,
+	})
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		return false
+	}
+	_ = tlsConn.Close()
 	return true
 }
 

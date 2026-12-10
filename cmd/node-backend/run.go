@@ -162,8 +162,9 @@ func (a *configApplier) capsStore() *upstreamCapsStore {
 }
 
 // capsSnapshot returns the stored probe results sorted by
-// host:port (0.1.18), for the health.upstream_caps list. An
-// empty store returns nil (the health field stays absent).
+// host:port (0.1.18), for the report-top-level upstream_caps list
+// (0.1.19: 0.1.18 nested it in health, which the panel rejects).
+// An empty store returns nil (the report field stays absent).
 func (a *configApplier) capsSnapshot() []upstreamCap {
 	snap := a.capsStore().Snapshot()
 	if len(snap) == 0 {

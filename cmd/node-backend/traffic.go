@@ -105,15 +105,6 @@ type trafficHealth struct {
 	// so a 0.1.16 agent must only be released after the panel
 	// accepts ipv6 — see 016-changes.md.
 	IPv6 string `json:"ipv6,omitempty"`
-	// UpstreamCaps is the probed capability of each distinct
-	// upstream proxy (0.1.18, panel 1.4.99): one entry per
-	// host:port, {"host","port","ipv6","udp"} — see egress.go.
-	// Unprobed or failed is false. Empty (no upstreams, or
-	// nothing probed yet) sends no key at all. Same release
-	// ordering as IPv6 above: the panel must accept
-	// upstream_caps first (1.4.99), or every traffic report is
-	// rejected with 400 and the spool grows.
-	UpstreamCaps []upstreamCap `json:"upstream_caps,omitempty"`
 }
 
 // trafficReport is one POST /api/v1/node/traffic body. The panel
@@ -127,6 +118,17 @@ type trafficReport struct {
 	Inbounds    []trafficInboundRow `json:"inbounds"`
 	Online      []trafficOnlineRow  `json:"online"`
 	Health      trafficHealth       `json:"health"`
+	// UpstreamCaps is the probed capability of each distinct
+	// upstream proxy (0.1.18, panel 1.4.99): one entry per
+	// host:port, {"host","port","ipv6","udp"} — see egress.go.
+	// Unprobed or failed is false. Empty (no upstreams, or
+	// nothing probed yet) sends no key at all. It rides at the
+	// report TOP level, where the panel reads it (nodeTrafficReport
+	// in panel/node_traffic.go). 0.1.18 nested it in health by
+	// mistake; the panel's health struct has no such field, so its
+	// strict decoder rejected every report from a node with an
+	// upstream with 400 and the spool grew (0.1.19 fix).
+	UpstreamCaps []upstreamCap `json:"upstream_caps,omitempty"`
 }
 
 // spoolMaxAge is how long an unconfirmed window is kept: older
@@ -392,6 +394,12 @@ func (r *trafficReporter) buildReport(windowStart, windowEnd time.Time, delta st
 		Online:      []trafficOnlineRow{},
 		Health:      r.buildHealth(),
 	}
+	// 0.1.19: upstream_caps rides at the report top level (see
+	// trafficReport). 0.1.18 put it in health and the panel's
+	// strict decoder rejected the whole report with 400.
+	if r.applier != nil {
+		rep.UpstreamCaps = r.applier.capsSnapshot()
+	}
 	for email, v := range delta.users {
 		if v[0] == 0 && v[1] == 0 {
 			continue
@@ -522,10 +530,6 @@ func (r *trafficReporter) buildHealth() trafficHealth {
 	// enumerates the interfaces fresh on every report).
 	if r.detectIPv6 != nil {
 		health.IPv6 = r.detectIPv6()
-	}
-	// 0.1.18: probed upstream capabilities (empty = no key).
-	if r.applier != nil {
-		health.UpstreamCaps = r.applier.capsSnapshot()
 	}
 	// Slice ⑧ (0.1.15): watchdog state rides the same health
 	// block (panel 1.4.75 shows it and sends the Telegram for

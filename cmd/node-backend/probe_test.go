@@ -12,8 +12,9 @@ import (
 // credentials live only in this file.
 
 func TestProbeUpstream(t *testing.T) {
-	// Full capability: IPv6 CONNECT ok, UDP ASSOCIATE + echo ok.
-	full := startFakeSocks(t, fakeSocksConfig{allowIPv6: true, udpEcho: true})
+	// Full capability: IPv6 CONNECT + TLS handshake ok, UDP
+	// ASSOCIATE + echo ok.
+	full := startFakeSocks(t, fakeSocksConfig{allowIPv6: true, udpEcho: true, tlsResponder: true})
 	up := &configUpstream{Host: "127.0.0.1", Port: full.Port()}
 	cap := probeUpstream(up)
 	if !cap.IPv6 || !cap.UDP {
@@ -33,8 +34,32 @@ func TestProbeUpstream(t *testing.T) {
 		t.Errorf("no-v6 upstream: udp = false, want true")
 	}
 
+	// CONNECT succeeds but the first bytes are reset (the real
+	// upstream since 2026-12-10): ipv6 false, udp true. A
+	// CONNECT-only probe would wrongly report ipv6 true here.
+	resetV6 := startFakeSocks(t, fakeSocksConfig{allowIPv6: true, udpEcho: true, resetOnData: true})
+	cap = probeUpstream(&configUpstream{Host: "127.0.0.1", Port: resetV6.Port()})
+	if cap.IPv6 {
+		t.Errorf("reset-on-data upstream: ipv6 = true, want false (CONNECT ok, data reset)")
+	}
+	if !cap.UDP {
+		t.Errorf("reset-on-data upstream: udp = false, want true")
+	}
+
+	// CONNECT succeeds but nothing ever answers data (silent
+	// drop): ipv6 false. Locks in the data-plane requirement —
+	// a CONNECT success alone must never report ipv6 true.
+	silentV6 := startFakeSocks(t, fakeSocksConfig{allowIPv6: true, udpEcho: true})
+	cap = probeUpstream(&configUpstream{Host: "127.0.0.1", Port: silentV6.Port()})
+	if cap.IPv6 {
+		t.Errorf("silent upstream: ipv6 = true, want false (CONNECT ok, no data reply)")
+	}
+	if !cap.UDP {
+		t.Errorf("silent upstream: udp = false, want true")
+	}
+
 	// ASSOCIATE refused (upstream has no UDP): udp false.
-	noUDP := startFakeSocks(t, fakeSocksConfig{allowIPv6: true, udpEcho: true, refuseAssociate: true})
+	noUDP := startFakeSocks(t, fakeSocksConfig{allowIPv6: true, udpEcho: true, refuseAssociate: true, tlsResponder: true})
 	cap = probeUpstream(&configUpstream{Host: "127.0.0.1", Port: noUDP.Port()})
 	if cap.UDP {
 		t.Errorf("refuse-associate upstream: udp = true, want false")
@@ -44,7 +69,7 @@ func TestProbeUpstream(t *testing.T) {
 	}
 
 	// UDP ASSOCIATE ok but no reply (datagrams dropped): udp false.
-	deadUDP := startFakeSocks(t, fakeSocksConfig{allowIPv6: true, udpEcho: false})
+	deadUDP := startFakeSocks(t, fakeSocksConfig{allowIPv6: true, udpEcho: false, tlsResponder: true})
 	cap = probeUpstream(&configUpstream{Host: "127.0.0.1", Port: deadUDP.Port()})
 	if cap.UDP {
 		t.Errorf("dead-udp upstream: udp = true, want false")
@@ -53,7 +78,7 @@ func TestProbeUpstream(t *testing.T) {
 	// Relay address 0.0.0.0: the probe rewrites it to the
 	// upstream Host (127.0.0.1 here) and the round trip works.
 	zeroRelay := startFakeSocks(t, fakeSocksConfig{
-		allowIPv6: true, udpEcho: true, relayAddr: net.ParseIP("0.0.0.0"),
+		allowIPv6: true, udpEcho: true, relayAddr: net.ParseIP("0.0.0.0"), tlsResponder: true,
 	})
 	cap = probeUpstream(&configUpstream{Host: "127.0.0.1", Port: zeroRelay.Port()})
 	if !cap.UDP {
@@ -63,7 +88,7 @@ func TestProbeUpstream(t *testing.T) {
 	// Auth: right credentials probe fine, wrong ones fail both.
 	authed := startFakeSocks(t, fakeSocksConfig{
 		username: "test-user", password: "test-pass",
-		allowIPv6: true, udpEcho: true,
+		allowIPv6: true, udpEcho: true, tlsResponder: true,
 	})
 	cap = probeUpstream(&configUpstream{Host: "127.0.0.1", Port: authed.Port(), Username: "test-user", Password: "test-pass"})
 	if !cap.IPv6 || !cap.UDP {

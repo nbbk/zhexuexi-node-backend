@@ -39,13 +39,15 @@
 //     straight to the upstream relay, not through the agent.
 //
 // upstreamCap is one probed upstream's capability, reported to
-// the panel in the 60 s traffic report as health.upstream_caps
-// (exact JSON shape: {"host","port","ipv6","udp"}). Unprobed or
-// failed = false. The panel must accept the field first
-// (1.4.99): its decodeJSON rejects unknown fields, so a 0.1.18
-// agent released before the panel accepts upstream_caps would
-// get every traffic report rejected with 400 (same ordering
-// rule as health.ipv6 in 0.1.16, see traffic.go).
+// the panel in the 60 s traffic report as upstream_caps at the
+// report top level (exact JSON shape: {"host","port","ipv6","udp"}).
+// Unprobed or failed = false. The panel must accept the field
+// first (1.4.99): its decodeJSON rejects unknown fields, so a
+// 0.1.18 agent released before the panel accepts upstream_caps
+// would get every traffic report rejected with 400 (same ordering
+// rule as health.ipv6 in 0.1.16, see traffic.go). 0.1.19 fix: the
+// field was nested in health in 0.1.18, which the panel rejects —
+// it now rides at the report top level, where the panel reads it.
 
 package main
 
@@ -179,7 +181,7 @@ func (s *upstreamCapsStore) Get(host string, port int) (upstreamCap, bool) {
 }
 
 // Snapshot returns the stored capabilities sorted by host, then
-// port, for the deterministic health.upstream_caps list.
+// port, for the deterministic upstream_caps list.
 func (s *upstreamCapsStore) Snapshot() []upstreamCap {
 	s.mu.Lock()
 	defer s.mu.Unlock()

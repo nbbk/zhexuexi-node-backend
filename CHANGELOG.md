@@ -3,7 +3,28 @@
 版本记录。当前版见 README 顶部的“版本现状”块；安装脚本里的 `VERSION`
 与 `cmd/node-backend/main.go` 的 `Version` 常量是同一版本号的三个落点。
 
-## 0.1.18（2026-12-10，未发版，dry-run）
+## 0.1.19（2026-12-10）
+
+修 0.1.18 的两个真 bug（0.1.18 已发版升机后暴露）：
+
+- `upstream_caps` 嵌错位置：0.1.18 把它放在上报的 `health` 对象里，面板
+  1.4.99 却在上报顶层读它（`nodeTrafficReport`；health 结构里没有这个字
+  段），面板 `decodeJSON` 全局 `DisallowUnknownFields` 见 health 里多出未
+  知字段就整单 400。配了上游的节点（美国01）每分钟上报失败、spool 在涨、
+  面板标它离线；没配上游的节点不带这个字段，上报正常。修法：`upstream_caps`
+  挪到上报顶层（与面板一致），从 health 里去掉；`omitempty` 保留（无上游不
+  发该键）；capsSnapshot／rev 逻辑不动。spool 里已攒的旧格式窗口会继续失
+  败、24 小时后过期丢弃，不用修 spool、不动面板。
+- v6 探测是假阳性：`probeUpstreamIPv6` 只看 SOCKS CONNECT 回包就判
+  IPv6=true，从不发数据。这条上游现在 CONNECT 成功但一发数据就被 reset
+  （经上游向 IPv6 目标发请求得 ConnectionResetError，IPv4 同法立刻回包），
+  于是自动档不写 `::/0` 拦断，客户端仍先撞 v6 再回落 v4（谷歌 1.78 秒、
+  YouTube 2.56 秒）。修法：CONNECT 成功后完成一次 TLS 握手（Cloudflare
+  DNS over TLS，SNI one.one.one.one，证书不校验——只看握手能不能完成），
+  reset／超时／无回包即 false；保持 3 秒超时与每上游每轮一次的频率。UDP
+  探测已是往返验证，不动。
+
+## 0.1.18（2026-12-10，已发版）
 
 上游出口控制（配面板 1.4.99、客户端 0.1.60 一起上）：
 

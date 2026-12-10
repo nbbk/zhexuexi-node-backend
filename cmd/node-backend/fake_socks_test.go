@@ -1,8 +1,16 @@
 package main
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"sync"
 	"syscall"
@@ -31,6 +39,17 @@ type fakeSocksConfig struct {
 	// allowIPv6: CONNECT to an IPv6 literal succeeds; when false
 	// it is refused (the real upstream's behaviour).
 	allowIPv6 bool
+	// resetOnData: CONNECT succeeds, but the first bytes the
+	// client sends are answered with a TCP reset — the real
+	// upstream's behaviour since 2026-12-10 (CONNECT ok, data
+	// reset). The probe must report IPv6 false for this fake.
+	resetOnData bool
+	// tlsResponder: after a successful CONNECT, complete a TLS
+	// server handshake (self-signed test cert) instead of just
+	// closing. The probe's data-plane check needs a peer that
+	// answers the handshake; without this the probe reports
+	// IPv6 false even when CONNECT succeeds.
+	tlsResponder bool
 	// refuseAssociate: ASSOCIATE is refused (upstream has no UDP).
 	refuseAssociate bool
 	// relayAddr is the bound address ASSOCIATE replies with;
@@ -61,6 +80,36 @@ type fakeSocks struct {
 	done       chan struct{}
 	wg         sync.WaitGroup
 }
+
+// fakeTLSCert is a self-signed certificate for the fake's TLS
+// responder (the probe uses InsecureSkipVerify, so any cert will
+// do). Generated once per test binary; ECDSA P-256 keeps it fast.
+var fakeTLSCert = sync.OnceValues(func() (tls.Certificate, error) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "fake-upstream.test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"one.one.one.one"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyBytes, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyBytes})
+	return tls.X509KeyPair(certPEM, keyPEM)
+})
 
 // startFakeSocks starts the fake upstream and registers its
 // cleanup with t.
@@ -216,6 +265,40 @@ func (f *fakeSocks) handleConn(conn net.Conn) {
 			return
 		}
 		_, _ = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0x7f, 0x00, 0x00, 0x01, 0x00, 0x00})
+		if f.cfg.resetOnData {
+			// The real upstream's behaviour (2026-12-10):
+			// CONNECT succeeds, the first bytes are answered
+			// with a reset. Read one byte, then close with
+			// RST (SO_LINGER 0) — the probe's handshake must
+			// fail on it.
+			buf := make([]byte, 1)
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+			_, _ = conn.Read(buf)
+			if tc, ok := conn.(*net.TCPConn); ok {
+				_ = tc.SetLinger(0)
+			}
+			return // deferred Close() sends the RST
+		}
+		if f.cfg.tlsResponder {
+			// Complete a TLS server handshake so the probe's
+			// data-plane check can succeed. The probe only
+			// needs the handshake to complete.
+			cert, err := fakeTLSCert()
+			if err != nil {
+				f.t.Logf("fake tls cert: %v", err)
+				return
+			}
+			tlsConn := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{cert}})
+			_ = tlsConn.SetDeadline(time.Now().Add(5 * time.Second))
+			if err := tlsConn.Handshake(); err != nil {
+				return
+			}
+			// Handshake done: the probe has its answer. Hold
+			// briefly so the client reads the final flight,
+			// then close.
+			time.Sleep(100 * time.Millisecond)
+			return
+		}
 		// Hold the connection briefly so the client can read
 		// the reply, then close (no forwarding — the mock
 		// never relays).

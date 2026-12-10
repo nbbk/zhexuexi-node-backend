@@ -557,8 +557,11 @@ func TestValidateEgressConfigs(t *testing.T) {
 }
 
 // TestReporterProbeUpstreams: the 60 s tick probes each distinct
-// upstream once (fake probe here) and the health block carries the
-// results as upstream_caps; with no upstreams the key is absent.
+// upstream once (fake probe here) and the report carries the
+// results as top-level upstream_caps; with no upstreams the key
+// is absent, and the health block never carries it (0.1.19: the
+// panel reads it at the top level and its strict decoder rejects
+// it inside health).
 func TestReporterProbeUpstreams(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &Config{
@@ -574,6 +577,9 @@ func TestReporterProbeUpstreams(t *testing.T) {
 	}
 	waitFor(t, 5*time.Second, "xray to start", sup.IsRunning)
 	rep := newTrafficReporter(cfg, nil, sup, nil, ap, nil)
+	reportOf := func() trafficReport {
+		return rep.buildReport(time.Unix(1799999400, 0), time.Unix(1799999460, 0), statsDelta{}, nil, nil)
+	}
 
 	// No applied config yet: nothing to probe, no key.
 	rep.probeUpstream = func(u *configUpstream) upstreamCap {
@@ -581,20 +587,31 @@ func TestReporterProbeUpstreams(t *testing.T) {
 		return upstreamCap{}
 	}
 	rep.probeUpstreams()
-	h := rep.buildHealth()
-	if h.UpstreamCaps != nil {
-		t.Errorf("health upstream_caps = %+v, want nil (nothing probed)", h.UpstreamCaps)
+	got := reportOf()
+	if got.UpstreamCaps != nil {
+		t.Errorf("report upstream_caps = %+v, want nil (nothing probed)", got.UpstreamCaps)
 	}
-	data, err := json.Marshal(h)
+	data, err := json.Marshal(got)
 	if err != nil {
-		t.Fatalf("marshal health: %v", err)
+		t.Fatalf("marshal report: %v", err)
 	}
 	if strings.Contains(string(data), "upstream_caps") {
-		t.Errorf("health JSON must not contain upstream_caps before any probe: %s", data)
+		t.Errorf("report JSON must not contain upstream_caps before any probe: %s", data)
+	}
+	if strings.Contains(string(data), `"health":{`) {
+		var m map[string]any
+		if err := json.Unmarshal(data, &m); err != nil {
+			t.Fatalf("unmarshal report: %v", err)
+		}
+		if h, ok := m["health"].(map[string]any); ok {
+			if _, ok := h["upstream_caps"]; ok {
+				t.Errorf("health block must not contain upstream_caps: %s", data)
+			}
+		}
 	}
 
 	// Two inbounds share one node upstream, one has its own:
-	// two distinct probes, sorted in the health list.
+	// two distinct probes, sorted in the report list.
 	nodeUp := &configUpstream{Host: "203.0.113.10", Port: 11080}
 	doc := testRealityDoc()
 	doc.Upstream = nodeUp
@@ -612,22 +629,31 @@ func TestReporterProbeUpstreams(t *testing.T) {
 	if len(probed) != 2 || !probed["203.0.113.10:11080"] || !probed["203.0.113.30:1080"] {
 		t.Errorf("probed = %v, want one probe per distinct upstream", probed)
 	}
-	h = rep.buildHealth()
-	if len(h.UpstreamCaps) != 2 {
-		t.Fatalf("health upstream_caps = %+v, want 2 entries", h.UpstreamCaps)
+	got = reportOf()
+	if len(got.UpstreamCaps) != 2 {
+		t.Fatalf("report upstream_caps = %+v, want 2 entries", got.UpstreamCaps)
 	}
-	if h.UpstreamCaps[0].Host != "203.0.113.10" || !h.UpstreamCaps[0].IPv6 || !h.UpstreamCaps[0].UDP {
-		t.Errorf("caps[0] = %+v, want node upstream ipv6+udp true", h.UpstreamCaps[0])
+	if got.UpstreamCaps[0].Host != "203.0.113.10" || !got.UpstreamCaps[0].IPv6 || !got.UpstreamCaps[0].UDP {
+		t.Errorf("caps[0] = %+v, want node upstream ipv6+udp true", got.UpstreamCaps[0])
 	}
-	if h.UpstreamCaps[1].Host != "203.0.113.30" || h.UpstreamCaps[1].IPv6 || !h.UpstreamCaps[1].UDP {
-		t.Errorf("caps[1] = %+v, want custom upstream ipv6 false udp true", h.UpstreamCaps[1])
+	if got.UpstreamCaps[1].Host != "203.0.113.30" || got.UpstreamCaps[1].IPv6 || !got.UpstreamCaps[1].UDP {
+		t.Errorf("caps[1] = %+v, want custom upstream ipv6 false udp true", got.UpstreamCaps[1])
 	}
-	data, err = json.Marshal(h)
+	data, err = json.Marshal(got)
 	if err != nil {
-		t.Fatalf("marshal health: %v", err)
+		t.Fatalf("marshal report: %v", err)
 	}
 	if !strings.Contains(string(data), `"upstream_caps":[{"host":"203.0.113.10","port":11080,"ipv6":true,"udp":true},{"host":"203.0.113.30","port":1080,"ipv6":false,"udp":true}]`) {
-		t.Errorf("health JSON upstream_caps shape wrong: %s", data)
+		t.Errorf("report JSON upstream_caps shape wrong: %s", data)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(data, &m); err != nil {
+		t.Fatalf("unmarshal report: %v", err)
+	}
+	if h, ok := m["health"].(map[string]any); ok {
+		if _, ok := h["upstream_caps"]; ok {
+			t.Errorf("health block must not contain upstream_caps: %s", data)
+		}
 	}
 }
 
