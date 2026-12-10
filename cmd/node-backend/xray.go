@@ -107,10 +107,24 @@ type xrayConfig struct {
 //     the catch-all. The socks outbound sends the target domain to
 //     the proxy (ATYP 0x03) instead of resolving it locally —
 //     verified live against Xray 26.11.9, see agent-020-changes.md.
-//     UDP goes through the same outbound via UDP associate;
+//   - egress IP versions + UDP relay (agent 0.1.18, panel
+//     1.4.99): each upstream inbound's TCP goes to its upstream
+//     socks outbound and its UDP to the local relay outbound
+//     ("upstream-relay[-<tag>]", 127.0.0.1:<relay-port> — the
+//     relay rewrites the loopback relay address the upstream
+//     returns to the upstream's public IP, see udprelay.go);
+//     IP-version block rules (ip ::/0 / 0.0.0.0/0 -> block) sit
+//     BEFORE the upstream rules and only ever block — an
+//     upstream inbound never routes to direct, in any mode or
+//     failure. The version rules come from egressPlan (egress.go)
+//     and need the egress ctx (probe results + relay ports);
+//     without a ctx an upstream inbound fails the render
+//     (fail closed). Inbounds without an upstream render
+//     byte-identical to before.
+//     UDP goes through the relay outbound via UDP associate;
 //     sandbox loopback UDP cannot be tested locally, so UDP
 //     end-to-end is left for real-device verification.
-func renderXrayConfig(doc *nodeConfig, apiPort int, certsDir string) (configJSON []byte, sha string, skippedTags []string, needsCertTags []string, err error) {
+func renderXrayConfig(doc *nodeConfig, apiPort int, certsDir string, egress ...egressCtx) (configJSON []byte, sha string, skippedTags []string, needsCertTags []string, err error) {
 	if apiPort <= 0 || apiPort > 65535 {
 		return nil, "", nil, nil, fmt.Errorf("invalid api port %d", apiPort)
 	}
@@ -188,32 +202,82 @@ func renderXrayConfig(doc *nodeConfig, apiPort int, certsDir string) (configJSON
 		// the catch-all keeps the 0.1.10/0.1.11 behaviour. With no
 		// upstream anywhere the plan is empty and the config is
 		// byte-identical to before.
+		//
+		// 0.1.18: the egress plan (egress.go) splits each upstream
+		// inbound's TCP (to its upstream socks outbound) from its
+		// UDP (to the local relay outbound), and puts IP-version
+		// block rules (ip CIDR -> block) ahead of both. The block
+		// rules only ever block: no rule in this block routes an
+		// upstream inbound to direct, in any mode or failure.
 		renderedTags := make([]string, 0, len(inbounds))
 		for _, ib := range inbounds {
 			renderedTags = append(renderedTags, ib.Tag)
 		}
-		upRules, upOutbounds, upFallback, err := upstreamOutboundsForRendered(doc, renderedTags)
+		plan, upOutbounds, upFallback, err := egressPlan(doc, renderedTags, firstEgressCtx(egress))
 		if err != nil {
 			return nil, "", nil, nil, fmt.Errorf("upstream: %w", err)
 		}
-		upTags := make([]string, 0, len(upOutbounds))
-		for tag := range upOutbounds {
-			upTags = append(upTags, tag)
+		// Relay outbounds (one per distinct upstream, loopback
+		// only): appended sorted by tag, next to the upstream
+		// outbounds they belong to.
+		relayTags := map[string]int{}
+		for _, r := range plan {
+			relayTags[r.RelayTag] = r.RelayPort
+		}
+		sortedRelayTags := make([]string, 0, len(relayTags))
+		for tag := range relayTags {
+			sortedRelayTags = append(sortedRelayTags, tag)
+		}
+		sort.Strings(sortedRelayTags)
+		// Upstream outbounds, sorted by tag (as before), each
+		// followed by nothing — relay outbounds go after them.
+		upTags := make([]string, 0)
+		seenUp := map[string]bool{}
+		for _, r := range plan {
+			if !seenUp[r.OutboundTag] {
+				seenUp[r.OutboundTag] = true
+				upTags = append(upTags, r.OutboundTag)
+			}
 		}
 		sort.Strings(upTags)
 		for _, tag := range upTags {
 			outbounds = append(outbounds, renderUpstreamOutboundTag(upOutbounds[tag], tag))
 		}
-		for _, tag := range upTags {
-			tags, ok := upRules[tag]
-			if !ok {
-				continue
+		for _, tag := range sortedRelayTags {
+			outbounds = append(outbounds, renderUpstreamOutboundTag(&configUpstream{Host: "127.0.0.1", Port: relayTags[tag]}, tag))
+		}
+		// Version block rules first (grouped by blocked version),
+		// then per-outbound TCP/UDP rules. In fallback mode the
+		// catch-all rules carry no inboundTag (whole node via
+		// proxy, as before) but the block rules are still
+		// per-inbound, so each inbound keeps its own mode.
+		for _, g := range egressBlockGroups(plan, renderedTags) {
+			ip := []string{}
+			if g.BlockV6 {
+				ip = append(ip, "::/0")
 			}
-			sort.Strings(tags)
-			rules = append(rules, map[string]any{"type": "field", "inboundTag": tags, "network": "tcp,udp", "outboundTag": tag})
+			if g.BlockV4 {
+				ip = append(ip, "0.0.0.0/0")
+			}
+			rules = append(rules, map[string]any{"type": "field", "inboundTag": g.Tags, "ip": ip, "outboundTag": "block"})
 		}
 		if upFallback {
-			rules = append(rules, map[string]any{"type": "field", "network": "tcp,udp", "outboundTag": "upstream"})
+			rules = append(rules, map[string]any{"type": "field", "network": "tcp", "outboundTag": "upstream"})
+			rules = append(rules, map[string]any{"type": "field", "network": "udp", "outboundTag": "upstream-relay"})
+		} else {
+			// Per-outbound rules, grouped by outbound tag:
+			// one TCP rule + one UDP rule per upstream outbound.
+			byOutbound := map[string][]string{}
+			for tag, r := range plan {
+				byOutbound[r.OutboundTag] = append(byOutbound[r.OutboundTag], tag)
+			}
+			for _, tag := range upTags {
+				tags := byOutbound[tag]
+				sort.Strings(tags)
+				relayTag := relayTagFor(tag)
+				rules = append(rules, map[string]any{"type": "field", "inboundTag": tags, "network": "tcp", "outboundTag": tag})
+				rules = append(rules, map[string]any{"type": "field", "inboundTag": tags, "network": "udp", "outboundTag": relayTag})
+			}
 		}
 	}
 	routing := map[string]any{"rules": rules}

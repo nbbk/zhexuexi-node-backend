@@ -45,7 +45,8 @@ func TestUpstreamPerInboundXray(t *testing.T) {
 	doc.Inbounds[0].Upstream = boolPtr1448(true)
 	doc.Inbounds[1].Upstream = boolPtr1448(false)
 	doc.Inbounds[2].Upstream = boolPtr1448(false)
-	data, _, _, _, err := renderXrayConfig(doc, 10085, "")
+	// 0.1.18: the flagged inbound is auto/unprobed (v4-only).
+	data, _, _, _, err := renderXrayConfig(doc, 10085, "", relayCtx(t, false, nil, map[*configUpstream]int{doc.Upstream: 18091}))
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -58,19 +59,25 @@ func TestUpstreamPerInboundXray(t *testing.T) {
 		t.Errorf("routing carries a final key (Xray has no such field): %v", routing)
 	}
 	rules, ok := routing["rules"].([]any)
-	if !ok || len(rules) != 2 {
-		t.Fatalf("routing rules = %v, want api rule + one per-inbound rule", routing["rules"])
+	if !ok || len(rules) != 4 {
+		t.Fatalf("routing rules = %v, want api + block + tcp + udp", routing["rules"])
 	}
 	if rule := strMap(t, rules[0]); rule["outboundTag"] != "api" {
 		t.Errorf("first rule = %v, want the api rule", rule)
 	}
-	rule := strMap(t, rules[1])
-	if rule["outboundTag"] != "upstream" || rule["network"] != "tcp,udp" {
-		t.Errorf("upstream rule = %v, want network tcp,udp -> upstream", rule)
+	if block := strMap(t, rules[1]); block["outboundTag"] != "block" || !ruleHasIP(block, "::/0") {
+		t.Errorf("block rule = %v, want ip [::/0] -> block", block)
+	}
+	rule := strMap(t, rules[2])
+	if rule["outboundTag"] != "upstream" || rule["network"] != "tcp" {
+		t.Errorf("upstream tcp rule = %v, want network tcp -> upstream", rule)
 	}
 	tags, ok := rule["inboundTag"].([]any)
 	if !ok || len(tags) != 1 || tags[0] != "reality-443" {
 		t.Errorf("upstream rule inboundTag = %v, want [reality-443]", rule["inboundTag"])
+	}
+	if udp := strMap(t, rules[3]); udp["outboundTag"] != "upstream-relay" || udp["network"] != "udp" {
+		t.Errorf("upstream udp rule = %v, want network udp -> upstream-relay", udp)
 	}
 
 	// All flags off: no upstream outbound, only the api rule.
@@ -106,7 +113,7 @@ func TestValidateXrayConfigPerInboundUpstream(t *testing.T) {
 	doc.Inbounds[0].Upstream = boolPtr1448(true)
 	doc.Inbounds[1].Upstream = boolPtr1448(false)
 	doc.Inbounds[2].Upstream = boolPtr1448(false)
-	data, _, _, _, err := renderXrayConfig(doc, 10085, "")
+	data, _, _, _, err := renderXrayConfig(doc, 10085, "", relayCtx(t, false, nil, map[*configUpstream]int{doc.Upstream: 18091}))
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -130,7 +137,8 @@ func TestUpstreamPerInboundSingbox(t *testing.T) {
 	doc.Inbounds[0].Upstream = boolPtr1448(true)
 	doc.Inbounds[1].Upstream = boolPtr1448(false)
 	doc.Inbounds[2].Upstream = boolPtr1448(false)
-	data, _, _, _, err := renderSingboxConfig(doc, certsDir)
+	// 0.1.18: the flagged inbound is auto/unprobed (v4-only).
+	data, _, _, _, err := renderSingboxConfig(doc, certsDir, relayCtx(t, false, nil, map[*configUpstream]int{doc.Upstream: 18091}))
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -146,16 +154,22 @@ func TestUpstreamPerInboundSingbox(t *testing.T) {
 		t.Errorf("route final = %v, want direct (only flagged inbounds go via upstream)", route["final"])
 	}
 	rules, ok := route["rules"].([]any)
-	if !ok || len(rules) != 1 {
-		t.Fatalf("route rules = %v, want one per-inbound rule", route["rules"])
+	if !ok || len(rules) != 3 {
+		t.Fatalf("route rules = %v, want block + tcp + udp", route["rules"])
 	}
-	r0 := strMap(t, rules[0])
-	if r0["outbound"] != "upstream" {
-		t.Errorf("rule outbound = %v, want upstream", r0["outbound"])
+	if rb := strMap(t, rules[0]); rb["outbound"] != "block" || rb["ip_version"] != float64(6) {
+		t.Errorf("block rule = %v, want ip_version 6 -> block", rb)
+	}
+	r0 := strMap(t, rules[1])
+	if r0["outbound"] != "upstream" || r0["network"] != "tcp" {
+		t.Errorf("rule outbound = %v, want network tcp -> upstream", r0["outbound"])
 	}
 	inb, ok := r0["inbound"].([]any)
 	if !ok || len(inb) != 1 || inb[0] != "hy2-443" {
 		t.Errorf("rule inbound = %v, want [hy2-443]", r0["inbound"])
+	}
+	if ru := strMap(t, rules[2]); ru["outbound"] != "upstream-relay" || ru["network"] != "udp" {
+		t.Errorf("udp rule = %v, want network udp -> upstream-relay", ru)
 	}
 
 	// All flags off: no upstream outbound, no rules, final direct.
@@ -183,16 +197,26 @@ func TestUpstreamPerInboundSingbox(t *testing.T) {
 	// All flags nil (old panel): fallback, final upstream, no rules.
 	docNil := testSingboxDoc()
 	docNil.Upstream = &configUpstream{Host: "203.0.113.10", Port: 11080}
-	dataNil, _, _, _, err := renderSingboxConfig(docNil, certsDir)
+	dataNil, _, _, _, err := renderSingboxConfig(docNil, certsDir, relayCtx(t, false, nil, map[*configUpstream]int{docNil.Upstream: 18091}))
 	if err != nil {
 		t.Fatalf("render nil flags: %v", err)
 	}
 	routeNil, ok := decodeSingbox(t, dataNil)["route"].(map[string]any)
-	if !ok || routeNil["final"] != "upstream" {
-		t.Errorf("nil-flags route = %v, want final upstream (old-panel fallback)", decodeSingbox(t, dataNil)["route"])
+	if !ok || routeNil["final"] != "direct" {
+		t.Errorf("nil-flags route = %v, want final direct (0.1.18: explicit rules carry the fallback)", decodeSingbox(t, dataNil)["route"])
 	}
-	if _, ok := routeNil["rules"]; ok {
-		t.Errorf("nil-flags route carries rules: %v", routeNil)
+	rulesNil, ok := routeNil["rules"].([]any)
+	if !ok || len(rulesNil) != 3 {
+		t.Fatalf("nil-flags route rules = %v, want block + tcp + udp", routeNil)
+	}
+	if rb := strMap(t, rulesNil[0]); rb["outbound"] != "block" || rb["ip_version"] != float64(6) {
+		t.Errorf("nil-flags block rule = %v, want ip_version 6 -> block", rb)
+	}
+	if rt := strMap(t, rulesNil[1]); rt["outbound"] != "upstream" || rt["network"] != "tcp" {
+		t.Errorf("nil-flags tcp rule = %v, want network tcp -> upstream", rt)
+	}
+	if ru := strMap(t, rulesNil[2]); ru["outbound"] != "upstream-relay" || ru["network"] != "udp" {
+		t.Errorf("nil-flags udp rule = %v, want network udp -> upstream-relay", ru)
 	}
 }
 
@@ -205,7 +229,7 @@ func TestValidateSingboxConfigPerInboundUpstream(t *testing.T) {
 	doc.Inbounds[0].Upstream = boolPtr1448(true)
 	doc.Inbounds[1].Upstream = boolPtr1448(false)
 	doc.Inbounds[2].Upstream = boolPtr1448(false)
-	data, _, _, _, err := renderSingboxConfig(doc, certsDir)
+	data, _, _, _, err := renderSingboxConfig(doc, certsDir, relayCtx(t, false, nil, map[*configUpstream]int{doc.Upstream: 18091}))
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}

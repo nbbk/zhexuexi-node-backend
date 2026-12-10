@@ -55,6 +55,14 @@ type configInbound struct {
 	UpstreamPort     int    `json:"upstream_port,omitempty"`
 	UpstreamUsername string `json:"upstream_username,omitempty"`
 	UpstreamPassword string `json:"upstream_password,omitempty"`
+	// EgressIPVersion is the per-inbound egress IP version
+	// (agent 0.1.18, panel 1.4.99): "auto" / "v4" / "v6".
+	// Missing (old panel) means auto. Only meaningful on an
+	// inbound that has an upstream; direct inbounds ignore it.
+	// The agent's config decode is lenient (json.Unmarshal in
+	// pullConfig), so an old panel that never sends the field
+	// and a new panel that does both decode fine.
+	EgressIPVersion string `json:"egress_ip_version,omitempty"`
 	// HopPorts is the UDP port-hopping range for this inbound
 	// (agent 0.1.16, goal-9 item ②, panel 1.4.76): "20000-30000".
 	// Empty means fall back to the document-level default; empty

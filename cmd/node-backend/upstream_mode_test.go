@@ -141,7 +141,13 @@ func TestUpstreamModeXray(t *testing.T) {
 	doc.Inbounds[1].UpstreamUsername = "cu"
 	doc.Inbounds[1].UpstreamPassword = "cp"
 	doc.Inbounds[2].UpstreamMode = "direct" // hy2-443: direct (and skipped by Xray anyway)
-	data, _, _, _, err := renderXrayConfig(doc, 10085, "")
+	// 0.1.18: both upstream inbounds are auto/unprobed (v4-only),
+	// so they share one ::/0 block rule ahead of the split rules.
+	ctx := relayCtx(t, false, nil, map[*configUpstream]int{
+		doc.Upstream: 18091,
+		&configUpstream{Host: "203.0.113.30", Port: 1080, Username: "cu", Password: "cp"}: 18092,
+	})
+	data, _, _, _, err := renderXrayConfig(doc, 10085, "", ctx)
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -171,24 +177,38 @@ func TestUpstreamModeXray(t *testing.T) {
 		t.Errorf("routing carries a final key (Xray has no such field): %v", routing)
 	}
 	rules, ok := routing["rules"].([]any)
-	if !ok || len(rules) != 3 {
-		t.Fatalf("routing rules = %v, want api + follow + custom", routing["rules"])
+	if !ok || len(rules) != 6 {
+		t.Fatalf("routing rules = %v, want api + block + tcp/udp follow + tcp/udp custom", routing["rules"])
 	}
-	follow := strMap(t, rules[1])
-	if follow["outboundTag"] != "upstream" || follow["network"] != "tcp,udp" {
-		t.Errorf("follow rule = %v, want network tcp,udp -> upstream", follow)
+	block := strMap(t, rules[1])
+	if block["outboundTag"] != "block" || !ruleHasIP(block, "::/0") {
+		t.Errorf("block rule = %v, want ip [::/0] -> block", block)
+	} else if tags := ruleTags(block); len(tags) != 2 || tags[0] != "reality-443" || tags[1] != "xhttp-443" {
+		t.Errorf("block rule tags = %v, want [reality-443 xhttp-443]", tags)
+	}
+	follow := strMap(t, rules[2])
+	if follow["outboundTag"] != "upstream" || follow["network"] != "tcp" {
+		t.Errorf("follow tcp rule = %v, want network tcp -> upstream", follow)
 	}
 	tags, ok := follow["inboundTag"].([]any)
 	if !ok || len(tags) != 1 || tags[0] != "reality-443" {
 		t.Errorf("follow rule inboundTag = %v, want [reality-443]", follow["inboundTag"])
 	}
-	customRule := strMap(t, rules[2])
-	if customRule["outboundTag"] != "upstream-xhttp-443" || customRule["network"] != "tcp,udp" {
-		t.Errorf("custom rule = %v, want network tcp,udp -> upstream-xhttp-443", customRule)
+	followUDP := strMap(t, rules[3])
+	if followUDP["outboundTag"] != "upstream-relay" || followUDP["network"] != "udp" {
+		t.Errorf("follow udp rule = %v, want network udp -> upstream-relay", followUDP)
+	}
+	customRule := strMap(t, rules[4])
+	if customRule["outboundTag"] != "upstream-xhttp-443" || customRule["network"] != "tcp" {
+		t.Errorf("custom tcp rule = %v, want network tcp -> upstream-xhttp-443", customRule)
 	}
 	tags, ok = customRule["inboundTag"].([]any)
 	if !ok || len(tags) != 1 || tags[0] != "xhttp-443" {
 		t.Errorf("custom rule inboundTag = %v, want [xhttp-443]", customRule["inboundTag"])
+	}
+	customUDP := strMap(t, rules[5])
+	if customUDP["outboundTag"] != "upstream-relay-xhttp-443" || customUDP["network"] != "udp" {
+		t.Errorf("custom udp rule = %v, want network udp -> upstream-relay-xhttp-443", customUDP)
 	}
 
 	// Dedup: two custom inbounds on the same proxy, no node
@@ -203,7 +223,9 @@ func TestUpstreamModeXray(t *testing.T) {
 		docDedup.Inbounds[i].UpstreamPassword = "cp"
 	}
 	docDedup.Inbounds[2].UpstreamMode = "direct"
-	dataDedup, _, _, _, err := renderXrayConfig(docDedup, 10085, "")
+	dataDedup, _, _, _, err := renderXrayConfig(docDedup, 10085, "", relayCtx(t, false, nil, map[*configUpstream]int{
+		&configUpstream{Host: "203.0.113.30", Port: 1080, Username: "cu", Password: "cp"}: 18092,
+	}))
 	if err != nil {
 		t.Fatalf("render dedup: %v", err)
 	}
@@ -215,16 +237,22 @@ func TestUpstreamModeXray(t *testing.T) {
 		t.Errorf("upstream-reality-443 outbound missing")
 	}
 	rulesDedup, ok := strMap(t, pDedup.m["routing"])["rules"].([]any)
-	if !ok || len(rulesDedup) != 2 {
-		t.Fatalf("dedup routing rules = %v, want api + one custom rule", pDedup.m["routing"])
+	if !ok || len(rulesDedup) != 4 {
+		t.Fatalf("dedup routing rules = %v, want api + block + tcp + udp", pDedup.m["routing"])
 	}
-	ruleDedup := strMap(t, rulesDedup[1])
-	if ruleDedup["outboundTag"] != "upstream-reality-443" {
-		t.Errorf("dedup rule = %v, want outboundTag upstream-reality-443", ruleDedup)
+	if blockDedup := strMap(t, rulesDedup[1]); blockDedup["outboundTag"] != "block" || !ruleHasIP(blockDedup, "::/0") {
+		t.Errorf("dedup block rule = %v, want ip [::/0] -> block", blockDedup)
+	}
+	ruleDedup := strMap(t, rulesDedup[2])
+	if ruleDedup["outboundTag"] != "upstream-reality-443" || ruleDedup["network"] != "tcp" {
+		t.Errorf("dedup rule = %v, want network tcp -> upstream-reality-443", ruleDedup)
 	}
 	tagsDedup, ok := ruleDedup["inboundTag"].([]any)
 	if !ok || len(tagsDedup) != 2 || tagsDedup[0] != "reality-443" || tagsDedup[1] != "xhttp-443" {
 		t.Errorf("dedup rule inboundTag = %v, want [reality-443 xhttp-443] sorted", ruleDedup["inboundTag"])
+	}
+	if udpDedup := strMap(t, rulesDedup[3]); udpDedup["outboundTag"] != "upstream-relay-reality-443" || udpDedup["network"] != "udp" {
+		t.Errorf("dedup udp rule = %v, want network udp -> upstream-relay-reality-443", udpDedup)
 	}
 
 	// Invalid custom proxy: render error, fail closed.
@@ -252,7 +280,10 @@ func TestValidateXrayConfigUpstreamMode(t *testing.T) {
 	doc.Inbounds[1].UpstreamHost = "203.0.113.30"
 	doc.Inbounds[1].UpstreamPort = 1080
 	doc.Inbounds[2].UpstreamMode = "direct"
-	data, _, _, _, err := renderXrayConfig(doc, 10085, "")
+	data, _, _, _, err := renderXrayConfig(doc, 10085, "", relayCtx(t, false, nil, map[*configUpstream]int{
+		doc.Upstream: 18091,
+		&configUpstream{Host: "203.0.113.30", Port: 1080}: 18092,
+	}))
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -279,7 +310,13 @@ func TestUpstreamModeSingbox(t *testing.T) {
 	doc.Inbounds[1].UpstreamMode = "follow" // tuic-443: node upstream
 	doc.Inbounds[2].UpstreamMode = "direct" // anytls-443: direct
 	doc.Inbounds[3].UpstreamMode = "follow" // reality-443: not a sing-box inbound, must not force anything
-	data, _, _, _, err := renderSingboxConfig(doc, certsDir)
+	// 0.1.18: both upstream inbounds are auto/unprobed (v4-only),
+	// so they share one ip_version 6 block rule ahead of the split rules.
+	ctx := relayCtx(t, false, nil, map[*configUpstream]int{
+		doc.Upstream: 18091,
+		&configUpstream{Host: "203.0.113.30", Port: 1080, Username: "cu", Password: "cp"}: 18092,
+	})
+	data, _, _, _, err := renderSingboxConfig(doc, certsDir, ctx)
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -302,24 +339,40 @@ func TestUpstreamModeSingbox(t *testing.T) {
 		t.Errorf("route final = %v, want direct", route["final"])
 	}
 	rules, ok := route["rules"].([]any)
-	if !ok || len(rules) != 2 {
-		t.Fatalf("route rules = %v, want one follow rule + one custom rule", route["rules"])
+	if !ok || len(rules) != 5 {
+		t.Fatalf("route rules = %v, want block + tcp/udp follow + tcp/udp custom", route["rules"])
 	}
 	r0 := strMap(t, rules[0])
-	if r0["outbound"] != "upstream" {
-		t.Errorf("first rule outbound = %v, want upstream (sorted first)", r0["outbound"])
+	if r0["outbound"] != "block" || r0["ip_version"] != float64(6) {
+		t.Errorf("block rule = %v, want ip_version 6 -> block", r0)
 	}
 	inb, ok := r0["inbound"].([]any)
-	if !ok || len(inb) != 1 || inb[0] != "tuic-443" {
-		t.Errorf("first rule inbound = %v, want [tuic-443]", r0["inbound"])
+	if !ok || len(inb) != 2 || inb[0] != "hy2-443" || inb[1] != "tuic-443" {
+		t.Errorf("block rule inbound = %v, want [hy2-443 tuic-443] sorted", r0["inbound"])
 	}
 	r1 := strMap(t, rules[1])
-	if r1["outbound"] != "upstream-hy2-443" {
-		t.Errorf("second rule outbound = %v, want upstream-hy2-443", r1["outbound"])
+	if r1["outbound"] != "upstream" || r1["network"] != "tcp" {
+		t.Errorf("follow tcp rule = %v, want network tcp -> upstream", r1)
 	}
 	inb, ok = r1["inbound"].([]any)
+	if !ok || len(inb) != 1 || inb[0] != "tuic-443" {
+		t.Errorf("follow rule inbound = %v, want [tuic-443]", r1["inbound"])
+	}
+	r2 := strMap(t, rules[2])
+	if r2["outbound"] != "upstream-relay" || r2["network"] != "udp" {
+		t.Errorf("follow udp rule = %v, want network udp -> upstream-relay", r2)
+	}
+	r3 := strMap(t, rules[3])
+	if r3["outbound"] != "upstream-hy2-443" || r3["network"] != "tcp" {
+		t.Errorf("custom tcp rule = %v, want network tcp -> upstream-hy2-443", r3)
+	}
+	inb, ok = r3["inbound"].([]any)
 	if !ok || len(inb) != 1 || inb[0] != "hy2-443" {
-		t.Errorf("second rule inbound = %v, want [hy2-443]", r1["inbound"])
+		t.Errorf("custom rule inbound = %v, want [hy2-443]", r3["inbound"])
+	}
+	r4 := strMap(t, rules[4])
+	if r4["outbound"] != "upstream-relay-hy2-443" || r4["network"] != "udp" {
+		t.Errorf("custom udp rule = %v, want network udp -> upstream-relay-hy2-443", r4)
 	}
 
 	// Dedup: hy2 + tuic on the same custom proxy, no node upstream.
@@ -333,7 +386,9 @@ func TestUpstreamModeSingbox(t *testing.T) {
 		docDedup.Inbounds[i].UpstreamPassword = "cp"
 	}
 	docDedup.Inbounds[2].UpstreamMode = "direct"
-	dataDedup, _, _, _, err := renderSingboxConfig(docDedup, certsDir)
+	dataDedup, _, _, _, err := renderSingboxConfig(docDedup, certsDir, relayCtx(t, false, nil, map[*configUpstream]int{
+		&configUpstream{Host: "203.0.113.30", Port: 1080, Username: "cu", Password: "cp"}: 18092,
+	}))
 	if err != nil {
 		t.Fatalf("render dedup: %v", err)
 	}
@@ -349,31 +404,47 @@ func TestUpstreamModeSingbox(t *testing.T) {
 		t.Errorf("dedup route = %v, want final direct", decDedup["route"])
 	}
 	rulesDedup, ok := routeDedup["rules"].([]any)
-	if !ok || len(rulesDedup) != 1 {
-		t.Fatalf("dedup route rules = %v, want one custom rule", routeDedup["rules"])
+	if !ok || len(rulesDedup) != 3 {
+		t.Fatalf("dedup route rules = %v, want block + tcp + udp", routeDedup["rules"])
 	}
-	rd := strMap(t, rulesDedup[0])
-	if rd["outbound"] != "upstream-hy2-443" {
-		t.Errorf("dedup rule outbound = %v, want upstream-hy2-443", rd["outbound"])
+	if rb := strMap(t, rulesDedup[0]); rb["outbound"] != "block" || rb["ip_version"] != float64(6) {
+		t.Errorf("dedup block rule = %v, want ip_version 6 -> block", rb)
+	}
+	rd := strMap(t, rulesDedup[1])
+	if rd["outbound"] != "upstream-hy2-443" || rd["network"] != "tcp" {
+		t.Errorf("dedup rule outbound = %v, want network tcp -> upstream-hy2-443", rd["outbound"])
 	}
 	inbDedup, ok := rd["inbound"].([]any)
 	if !ok || len(inbDedup) != 2 || inbDedup[0] != "hy2-443" || inbDedup[1] != "tuic-443" {
 		t.Errorf("dedup rule inbound = %v, want [hy2-443 tuic-443] sorted", rd["inbound"])
 	}
+	if ru := strMap(t, rulesDedup[2]); ru["outbound"] != "upstream-relay-hy2-443" || ru["network"] != "udp" {
+		t.Errorf("dedup udp rule = %v, want network udp -> upstream-relay-hy2-443", ru)
+	}
 
 	// Mode "" everywhere (old panel): fallback, final upstream.
 	docNil := testSingboxDoc()
 	docNil.Upstream = &configUpstream{Host: "203.0.113.10", Port: 11080}
-	dataNil, _, _, _, err := renderSingboxConfig(docNil, certsDir)
+	dataNil, _, _, _, err := renderSingboxConfig(docNil, certsDir, relayCtx(t, false, nil, map[*configUpstream]int{docNil.Upstream: 18091}))
 	if err != nil {
 		t.Fatalf("render nil modes: %v", err)
 	}
 	routeNil, ok := decodeSingbox(t, dataNil)["route"].(map[string]any)
-	if !ok || routeNil["final"] != "upstream" {
-		t.Errorf("nil-modes route = %v, want final upstream (old-panel fallback)", decodeSingbox(t, dataNil)["route"])
+	if !ok || routeNil["final"] != "direct" {
+		t.Errorf("nil-modes route = %v, want final direct (0.1.18: explicit rules carry the fallback)", decodeSingbox(t, dataNil)["route"])
 	}
-	if _, ok := routeNil["rules"]; ok {
-		t.Errorf("nil-modes route carries rules: %v", routeNil)
+	rulesNil, ok := routeNil["rules"].([]any)
+	if !ok || len(rulesNil) != 3 {
+		t.Fatalf("nil-modes route rules = %v, want block + tcp + udp", routeNil)
+	}
+	if rb := strMap(t, rulesNil[0]); rb["outbound"] != "block" || rb["ip_version"] != float64(6) {
+		t.Errorf("nil-modes block rule = %v, want ip_version 6 -> block", rb)
+	}
+	if rt := strMap(t, rulesNil[1]); rt["outbound"] != "upstream" || rt["network"] != "tcp" {
+		t.Errorf("nil-modes tcp rule = %v, want network tcp -> upstream", rt)
+	}
+	if ru := strMap(t, rulesNil[2]); ru["outbound"] != "upstream-relay" || ru["network"] != "udp" {
+		t.Errorf("nil-modes udp rule = %v, want network udp -> upstream-relay", ru)
 	}
 }
 
@@ -388,7 +459,10 @@ func TestValidateSingboxConfigUpstreamMode(t *testing.T) {
 	doc.Inbounds[0].UpstreamPort = 1080
 	doc.Inbounds[1].UpstreamMode = "follow"
 	doc.Inbounds[2].UpstreamMode = "direct"
-	data, _, _, _, err := renderSingboxConfig(doc, certsDir)
+	data, _, _, _, err := renderSingboxConfig(doc, certsDir, relayCtx(t, false, nil, map[*configUpstream]int{
+		doc.Upstream: 18091,
+		&configUpstream{Host: "203.0.113.30", Port: 1080}: 18092,
+	}))
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}

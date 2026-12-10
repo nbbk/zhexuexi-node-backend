@@ -172,7 +172,11 @@ func TestUpstreamDNSPassthrough(t *testing.T) {
 		startMockSocks5(t, dir, logPath, "res-user", "res-pass")
 		doc := testRealityDoc()
 		doc.Upstream = &configUpstream{Host: "127.0.0.1", Port: mockSocks5Port, Username: "res-user", Password: "res-pass"}
-		data, _, _, _, err := renderXrayConfig(doc, 10085, "")
+		// 0.1.18: fallback render needs the egress ctx (relay port
+		// for the node upstream). The domain CONNECT below must
+		// still reach the mock: the ::/0 block rule only matches
+		// literal IPv6 destinations, never domains.
+		data, _, _, _, err := renderXrayConfig(doc, 10085, "", relayCtx(t, false, nil, map[*configUpstream]int{doc.Upstream: 18091}))
 		if err != nil {
 			t.Fatalf("render: %v", err)
 		}
@@ -219,7 +223,12 @@ func TestUpstreamDNSPassthrough(t *testing.T) {
 		writeTestCert(t, certsDir, 1, "node.example.com")
 		doc := testSingboxDoc()
 		doc.Upstream = &configUpstream{Host: "127.0.0.1", Port: mockSocks5Port}
-		data, _, _, _, err := renderSingboxConfig(doc, certsDir)
+		// 0.1.18: fallback render needs the egress ctx (relay port
+		// for the node upstream). The rendered rules name the real
+		// inbound tags, so after swapping the inbounds for the
+		// SOCKS door the rules are re-pointed at it; the domain
+		// CONNECT below must still reach the mock.
+		data, _, _, _, err := renderSingboxConfig(doc, certsDir, relayCtx(t, false, nil, map[*configUpstream]int{doc.Upstream: 18091}))
 		if err != nil {
 			t.Fatalf("render: %v", err)
 		}
@@ -231,6 +240,15 @@ func TestUpstreamDNSPassthrough(t *testing.T) {
 			"type": "socks", "tag": "socks-in",
 			"listen": "127.0.0.1", "listen_port": singboxInboundPort,
 		}}
+		if route, ok := cfg["route"].(map[string]any); ok {
+			if rules, ok := route["rules"].([]any); ok {
+				for _, r := range rules {
+					if m, ok := r.(map[string]any); ok {
+						m["inbound"] = []any{"socks-in"}
+					}
+				}
+			}
+		}
 		delete(cfg, "experimental")
 		wrapped, err := json.Marshal(cfg)
 		if err != nil {

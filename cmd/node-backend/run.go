@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"sync"
 	"syscall"
 	"time"
@@ -119,12 +120,193 @@ type configApplier struct {
 	// override it. Nil means no hopping support (applyHopRules
 	// is skipped).
 	hopRun *hopRunner
+	// relays are the local UDP SOCKS relays (0.1.18), one per
+	// distinct upstream identity, keyed by upstreamIdentityKey.
+	// A relay lives across applies so its rendered 127.0.0.1
+	// port stays stable; it is stopped when its upstream
+	// disappears from the config. Guarded by mu (see
+	// syncRelays: network work happens outside the lock).
+	relays map[string]*udpRelay
+	// lastDoc is the last config passed to apply (0.1.18): the
+	// probe's upstream list and the caps-change re-apply read
+	// it. Set on every apply, even when the render fails.
+	lastDoc *nodeConfig
+	// caps is the shared probe-result store (0.1.18): the
+	// traffic reporter writes it, the render reads it.
+	caps *upstreamCapsStore
+	// lastCapsRev is the caps revision the last successful
+	// apply rendered with (0.1.18); a newer revision means a
+	// probe round changed something and the config must be
+	// re-rendered (auto mode may have flipped).
+	lastCapsRev int
+	// nodeHasIPv6 reports whether this node has a global IPv6
+	// (0.1.18, for the auto egress mode); nil means the
+	// default detectGlobalIPv6() != "". Tests override it.
+	nodeHasIPv6 func() bool
 }
 
 // newConfigApplier builds an applier for cfg. sbSup may be nil (tests
 // and Xray-only nodes): sing-box is then not managed at all.
 func newConfigApplier(cfg *Config, sup *supervisor, sbSup *supervisor) *configApplier {
-	return &configApplier{cfg: cfg, sup: sup, sbSup: sbSup, wdSettings: defaultWatchdogSettings(), hopRun: defaultHopRunner()}
+	return &configApplier{cfg: cfg, sup: sup, sbSup: sbSup, wdSettings: defaultWatchdogSettings(), hopRun: defaultHopRunner(), relays: map[string]*udpRelay{}, caps: newUpstreamCapsStore()}
+}
+
+// capsStore returns the shared probe-result store (0.1.18).
+func (a *configApplier) capsStore() *upstreamCapsStore {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.caps == nil {
+		a.caps = newUpstreamCapsStore()
+	}
+	return a.caps
+}
+
+// capsSnapshot returns the stored probe results sorted by
+// host:port (0.1.18), for the health.upstream_caps list. An
+// empty store returns nil (the health field stays absent).
+func (a *configApplier) capsSnapshot() []upstreamCap {
+	snap := a.capsStore().Snapshot()
+	if len(snap) == 0 {
+		return nil
+	}
+	return snap
+}
+
+// distinctUpstreams returns the distinct upstream proxies of the
+// last applied config (0.1.18), sorted by host:port — the probe
+// list. Node-level plus every custom per-inbound upstream; a
+// proxy shared by several inbounds is probed once.
+func (a *configApplier) distinctUpstreams() []*configUpstream {
+	a.mu.Lock()
+	doc := a.lastDoc
+	a.mu.Unlock()
+	if doc == nil {
+		return nil
+	}
+	byKey := map[string]*configUpstream{}
+	if doc.Upstream != nil {
+		byKey[upstreamIdentityKey(doc.Upstream)] = doc.Upstream
+	}
+	for i := range doc.Inbounds {
+		in := &doc.Inbounds[i]
+		if !in.Enabled || in.UpstreamMode != "custom" {
+			continue
+		}
+		u := &configUpstream{Host: in.UpstreamHost, Port: in.UpstreamPort, Username: in.UpstreamUsername, Password: in.UpstreamPassword}
+		byKey[upstreamIdentityKey(u)] = u
+	}
+	out := make([]*configUpstream, 0, len(byKey))
+	for _, u := range byKey {
+		out = append(out, u)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Host != out[j].Host {
+			return out[i].Host < out[j].Host
+		}
+		return out[i].Port < out[j].Port
+	})
+	return out
+}
+
+// nodeHasIPv6Value reports whether this node has a global IPv6
+// (0.1.18, for the auto egress mode).
+func (a *configApplier) nodeHasIPv6Value() bool {
+	if a.nodeHasIPv6 != nil {
+		return a.nodeHasIPv6()
+	}
+	return detectGlobalIPv6() != ""
+}
+
+// syncRelays reconciles the local UDP relays (0.1.18) with nc:
+// one relay per distinct upstream identity in the doc
+// (node-level + every custom per-inbound upstream), kept across
+// applies so the rendered port stays stable; relays whose
+// upstream is gone are stopped. It returns the identity ->
+// 127.0.0.1 port map for the render. A relay that fails to
+// start aborts the apply (fail closed: the cores must never be
+// rendered with a UDP leg pointing at a dead relay).
+func (a *configApplier) syncRelays(nc *nodeConfig) (map[string]int, error) {
+	wanted := map[string]*configUpstream{}
+	if nc.Upstream != nil {
+		wanted[upstreamIdentityKey(nc.Upstream)] = nc.Upstream
+	}
+	for i := range nc.Inbounds {
+		in := &nc.Inbounds[i]
+		if !in.Enabled || in.UpstreamMode != "custom" {
+			continue
+		}
+		u := &configUpstream{Host: in.UpstreamHost, Port: in.UpstreamPort, Username: in.UpstreamUsername, Password: in.UpstreamPassword}
+		wanted[upstreamIdentityKey(u)] = u
+	}
+	a.mu.Lock()
+	keep := map[string]*udpRelay{}
+	var stop []*udpRelay
+	for key, r := range a.relays {
+		if _, ok := wanted[key]; ok {
+			keep[key] = r
+		} else {
+			stop = append(stop, r)
+		}
+	}
+	a.mu.Unlock()
+	ports := map[string]int{}
+	for key, u := range wanted {
+		if r, ok := keep[key]; ok {
+			ports[key] = r.Port()
+			continue
+		}
+		r, err := newUDPRelay(u)
+		if err != nil {
+			// Fail closed, but leave the old relays alone:
+			// the apply aborts and the next pull retries the
+			// start; nothing is rendered against a dead relay.
+			return nil, fmt.Errorf("start udp relay for %s:%d: %w", u.Host, u.Port, err)
+		}
+		keep[key] = r
+		ports[key] = r.Port()
+	}
+	a.mu.Lock()
+	a.relays = keep
+	a.mu.Unlock()
+	for _, r := range stop {
+		_ = r.Close()
+	}
+	return ports, nil
+}
+
+// egressCtxFor builds the render-time egress ctx (0.1.18) from
+// the current probe results, the node's IPv6, and the relay
+// ports syncRelays just reconciled.
+func (a *configApplier) egressCtxFor(relayPorts map[string]int) egressCtx {
+	caps := map[string]upstreamCap{}
+	for _, c := range a.capsStore().Snapshot() {
+		caps[upstreamCapKey(c.Host, c.Port)] = c
+	}
+	return egressCtx{NodeHasIPv6: a.nodeHasIPv6Value(), Caps: caps, RelayPorts: relayPorts}
+}
+
+// applyIfCapsChanged re-applies the last config when a probe
+// round changed a capability since the last render (0.1.18):
+// the auto egress mode may have flipped (an upstream proved
+// IPv6, or stopped proving it), and only a re-render moves the
+// version rules. When the rendered config is unchanged the
+// apply early-returns, so a stable probe costs nothing; when
+// it changed, the cores restart with the new rules. It never
+// fails the run loop: the error is returned for logging and
+// the next cycle retries.
+func (a *configApplier) applyIfCapsChanged() error {
+	rev := a.capsStore().Rev()
+	a.mu.Lock()
+	lastRev := a.lastCapsRev
+	doc := a.lastDoc
+	a.mu.Unlock()
+	if doc == nil || rev == lastRev {
+		return nil
+	}
+	if err := a.apply(doc); err != nil {
+		return fmt.Errorf("re-apply after upstream capability change: %w", err)
+	}
+	return nil
 }
 
 // watchdogSettings returns the effective watchdog tuning from the
@@ -402,11 +584,11 @@ func checkCrossCoreTCPPorts(xrayJSON, singboxJSON []byte) error {
 // by path, not by content), so without this flag the SHA-equal
 // shortcut would leave the old certificate loaded. Any failure
 // leaves the running sing-box untouched and the next pull retries.
-func (a *configApplier) applySingbox(nc *nodeConfig, xrayData []byte, certChanged bool) error {
+func (a *configApplier) applySingbox(nc *nodeConfig, xrayData []byte, certChanged bool, egress ...egressCtx) error {
 	if a.sbSup == nil {
 		return nil
 	}
-	data, sha, skipped, needsCert, err := renderSingboxConfig(nc, a.certsDir())
+	data, sha, skipped, needsCert, err := renderSingboxConfig(nc, a.certsDir(), egress...)
 	if err != nil {
 		return fmt.Errorf("render sing-box config: %w", err)
 	}
@@ -581,6 +763,13 @@ func (a *configApplier) apply(nc *nodeConfig) error {
 		return err
 	}
 	a.clearError()
+	// 0.1.18: record the caps revision this apply rendered
+	// with, so applyIfCapsChanged only re-applies on a real
+	// probe change.
+	rev := a.capsStore().Rev()
+	a.mu.Lock()
+	a.lastCapsRev = rev
+	a.mu.Unlock()
 	// Port hopping (0.1.16, goal-9 item ②): rebuild the DNAT
 	// rules for the new config, idempotently. A firewall failure
 	// is logged and surfaced in health.last_error, but never
@@ -646,7 +835,18 @@ func (a *configApplier) applyInner(nc *nodeConfig) error {
 	// that core's reload path instead.
 	xrayCertChanged := certChangeAffects(changedCerts, xrayTLSRefs(nc))
 	sbCertChanged := certChangeAffects(changedCerts, singboxTLSRefs(nc))
-	data, sha, skipped, needsCert, err := renderXrayConfig(nc, a.cfg.APIPort, a.certsDir())
+	// 0.1.18: remember the doc (probe list + caps-change
+	// re-apply) and reconcile the UDP relays before either core
+	// renders — both renders reference the relay ports.
+	a.mu.Lock()
+	a.lastDoc = nc
+	a.mu.Unlock()
+	relayPorts, err := a.syncRelays(nc)
+	if err != nil {
+		return fmt.Errorf("sync udp relays: %w", err)
+	}
+	egress := a.egressCtxFor(relayPorts)
+	data, sha, skipped, needsCert, err := renderXrayConfig(nc, a.cfg.APIPort, a.certsDir(), egress)
 	if err != nil {
 		return fmt.Errorf("render xray config: %w", err)
 	}
@@ -658,7 +858,7 @@ func (a *configApplier) applyInner(nc *nodeConfig) error {
 	}
 	// Slice 5: sing-box applies first — a sing-box failure leaves
 	// Xray untouched and the next pull retries both cores together.
-	if err := a.applySingbox(nc, data, sbCertChanged); err != nil {
+	if err := a.applySingbox(nc, data, sbCertChanged, egress); err != nil {
 		return err
 	}
 	newUsers := effectiveUsers(nc.Users)
@@ -867,6 +1067,13 @@ func runAgent(args []string) error {
 		// for replay; it never stops the pull loop.
 		if err := reporter.tick(time.Now()); err != nil {
 			log.Printf("traffic report failed: %v; window spooled for replay", err)
+		}
+		// 0.1.18: the tick's probe round may have changed an
+		// upstream capability; re-render when it did (the auto
+		// egress mode may have flipped). A failure is logged
+		// and retried next cycle; it never stops the pull loop.
+		if err := applier.applyIfCapsChanged(); err != nil {
+			log.Printf("upstream capability re-apply failed: %v; retrying next cycle", err)
 		}
 		// Self-upgrade (1.4.53): one check per cycle, after the
 		// pull and the traffic report. A check error is logged

@@ -745,7 +745,10 @@ func TestRenderUpstreamXray(t *testing.T) {
 
 	doc := testRealityDoc()
 	doc.Upstream = &configUpstream{Host: "203.0.113.10", Port: 11080, Username: "res-user", Password: "res-pass"}
-	data, _, _, _, err := renderXrayConfig(doc, 10085, "")
+	// 0.1.18: the fallback render needs the egress ctx (relay port
+	// for the node upstream); version block + split TCP/UDP below.
+	ctx := relayCtx(t, false, nil, map[*configUpstream]int{doc.Upstream: 18091})
+	data, _, _, _, err := renderXrayConfig(doc, 10085, "", ctx)
 	if err != nil {
 		t.Fatalf("render upstream: %v", err)
 	}
@@ -773,18 +776,27 @@ func TestRenderUpstreamXray(t *testing.T) {
 	if _, ok := routing["final"]; ok {
 		t.Errorf("routing carries a final key (Xray has no such field): %v", routing)
 	}
-	// The api rule is untouched and still first; the catch-all rule
-	// is last (rules are first-match, so the api door never goes
-	// through the proxy).
+	// The api rule is untouched and still first; then the 0.1.18
+	// version block rule (::/0, both inbounds are auto/unprobed),
+	// then the split TCP/UDP catch-all rules (rules are
+	// first-match, so the api door never goes through the proxy).
 	rules, ok := routing["rules"].([]any)
-	if !ok || len(rules) != 2 {
-		t.Fatalf("routing rules = %v, want api rule + catch-all rule", routing["rules"])
+	if !ok || len(rules) != 4 {
+		t.Fatalf("routing rules = %v, want api + block + tcp + udp catch-alls", routing["rules"])
 	}
 	if rule := strMap(t, rules[0]); rule["outboundTag"] != "api" {
 		t.Errorf("first rule = %v, want the api rule", rule)
 	}
-	if rule := strMap(t, rules[1]); rule["outboundTag"] != "upstream" || rule["network"] != "tcp,udp" {
-		t.Errorf("catch-all rule = %v, want network tcp,udp -> upstream", rule)
+	if rule := strMap(t, rules[1]); rule["outboundTag"] != "block" || !ruleHasIP(rule, "::/0") {
+		t.Errorf("block rule = %v, want ip [::/0] -> block", rule)
+	} else if tags := ruleTags(rule); len(tags) != 2 || tags[0] != "reality-443" || tags[1] != "xhttp-443" {
+		t.Errorf("block rule tags = %v, want [reality-443 xhttp-443]", tags)
+	}
+	if rule := strMap(t, rules[2]); rule["outboundTag"] != "upstream" || rule["network"] != "tcp" {
+		t.Errorf("tcp catch-all = %v, want network tcp -> upstream", rule)
+	}
+	if rule := strMap(t, rules[3]); rule["outboundTag"] != "upstream-relay" || rule["network"] != "udp" {
+		t.Errorf("udp catch-all = %v, want network udp -> upstream-relay", rule)
 	}
 	// The direct outbound stays: only the final changes, so an
 	// explicit per-rule override could still use it.
@@ -795,7 +807,7 @@ func TestRenderUpstreamXray(t *testing.T) {
 	// No authentication: users is omitted, not an empty list.
 	docNoAuth := testRealityDoc()
 	docNoAuth.Upstream = &configUpstream{Host: "203.0.113.10", Port: 11080}
-	dataNoAuth, _, _, _, err := renderXrayConfig(docNoAuth, 10085, "")
+	dataNoAuth, _, _, _, err := renderXrayConfig(docNoAuth, 10085, "", relayCtx(t, false, nil, map[*configUpstream]int{docNoAuth.Upstream: 18091}))
 	if err != nil {
 		t.Fatalf("render no-auth upstream: %v", err)
 	}
@@ -852,7 +864,7 @@ func TestValidateXrayConfigUpstream(t *testing.T) {
 	}
 	doc := testRealityDoc()
 	doc.Upstream = &configUpstream{Host: "203.0.113.10", Port: 11080, Username: "res-user", Password: "res-pass"}
-	data, _, _, _, err := renderXrayConfig(doc, 10085, "")
+	data, _, _, _, err := renderXrayConfig(doc, 10085, "", relayCtx(t, false, nil, map[*configUpstream]int{doc.Upstream: 18091}))
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}

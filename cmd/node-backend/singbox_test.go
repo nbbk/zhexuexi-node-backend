@@ -309,7 +309,11 @@ func TestRenderUpstreamSingbox(t *testing.T) {
 
 	doc := testSingboxDoc()
 	doc.Upstream = &configUpstream{Host: "203.0.113.10", Port: 11080, Username: "res-user", Password: "res-pass"}
-	data, _, _, _, err := renderSingboxConfig(doc, certsDir)
+	// 0.1.18: the fallback render needs the egress ctx (relay port
+	// for the node upstream); final stays direct, explicit
+	// per-inbound rules carry the fallback.
+	ctx := relayCtx(t, false, nil, map[*configUpstream]int{doc.Upstream: 18091})
+	data, _, _, _, err := renderSingboxConfig(doc, certsDir, ctx)
 	if err != nil {
 		t.Fatalf("render upstream: %v", err)
 	}
@@ -328,8 +332,21 @@ func TestRenderUpstreamSingbox(t *testing.T) {
 		t.Errorf("upstream auth = %v/%v, want res-user/res-pass", up["username"], up["password"])
 	}
 	route, ok := decoded["route"].(map[string]any)
-	if !ok || route["final"] != "upstream" {
-		t.Errorf("route = %v, want final upstream", decoded["route"])
+	if !ok || route["final"] != "direct" {
+		t.Errorf("route = %v, want final direct (0.1.18: explicit rules carry the fallback)", decoded["route"])
+	}
+	rules, ok := route["rules"].([]any)
+	if !ok || len(rules) != 3 {
+		t.Fatalf("route rules = %v, want block + tcp + udp", route["rules"])
+	}
+	if r0 := strMap(t, rules[0]); r0["outbound"] != "block" || r0["ip_version"] != float64(6) {
+		t.Errorf("block rule = %v, want ip_version 6 -> block", r0)
+	}
+	if r1 := strMap(t, rules[1]); r1["outbound"] != "upstream" || r1["network"] != "tcp" {
+		t.Errorf("tcp rule = %v, want network tcp -> upstream", r1)
+	}
+	if r2 := strMap(t, rules[2]); r2["outbound"] != "upstream-relay" || r2["network"] != "udp" {
+		t.Errorf("udp rule = %v, want network udp -> upstream-relay", r2)
 	}
 	if findOutbound(t, decoded, "direct")["type"] != "direct" {
 		t.Errorf("direct outbound changed")
@@ -338,7 +355,7 @@ func TestRenderUpstreamSingbox(t *testing.T) {
 	// No authentication: username/password are omitted.
 	docNoAuth := testSingboxDoc()
 	docNoAuth.Upstream = &configUpstream{Host: "203.0.113.10", Port: 11080}
-	dataNoAuth, _, _, _, err := renderSingboxConfig(docNoAuth, certsDir)
+	dataNoAuth, _, _, _, err := renderSingboxConfig(docNoAuth, certsDir, relayCtx(t, false, nil, map[*configUpstream]int{docNoAuth.Upstream: 18091}))
 	if err != nil {
 		t.Fatalf("render no-auth upstream: %v", err)
 	}
@@ -389,7 +406,7 @@ func TestValidateSingboxConfigUpstream(t *testing.T) {
 	writeTestCert(t, certsDir, 1, "node.example.com")
 	doc := testSingboxDoc()
 	doc.Upstream = &configUpstream{Host: "203.0.113.10", Port: 11080, Username: "res-user", Password: "res-pass"}
-	data, _, _, _, err := renderSingboxConfig(doc, certsDir)
+	data, _, _, _, err := renderSingboxConfig(doc, certsDir, relayCtx(t, false, nil, map[*configUpstream]int{doc.Upstream: 18091}))
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}

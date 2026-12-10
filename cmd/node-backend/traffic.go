@@ -105,6 +105,15 @@ type trafficHealth struct {
 	// so a 0.1.16 agent must only be released after the panel
 	// accepts ipv6 — see 016-changes.md.
 	IPv6 string `json:"ipv6,omitempty"`
+	// UpstreamCaps is the probed capability of each distinct
+	// upstream proxy (0.1.18, panel 1.4.99): one entry per
+	// host:port, {"host","port","ipv6","udp"} — see egress.go.
+	// Unprobed or failed is false. Empty (no upstreams, or
+	// nothing probed yet) sends no key at all. Same release
+	// ordering as IPv6 above: the panel must accept
+	// upstream_caps first (1.4.99), or every traffic report is
+	// rejected with 400 and the spool grows.
+	UpstreamCaps []upstreamCap `json:"upstream_caps,omitempty"`
 }
 
 // trafficReport is one POST /api/v1/node/traffic body. The panel
@@ -204,6 +213,10 @@ type trafficReporter struct {
 	// (0.1.16, goal-9 item ③); production uses
 	// detectGlobalIPv6, tests override it.
 	detectIPv6 func() string
+	// probeUpstream probes one upstream proxy's capabilities
+	// (0.1.18); production uses probeUpstream, tests override
+	// it with a fake. Nil means the default probe.
+	probeUpstream func(*configUpstream) upstreamCap
 }
 
 // newTrafficReporter builds a reporter. stats may be nil for the
@@ -257,6 +270,13 @@ func (r *trafficReporter) tick(now time.Time) error {
 	if now.Unix() <= windowStart.Unix() {
 		return nil
 	}
+
+	// Upstream capability probe (0.1.18): one short probe per
+	// distinct upstream on this same 60 s tick, reusing the
+	// health-check cadence. A probe failure is a false
+	// capability, never a tick error; results ride the health
+	// block below and the next render's auto mode.
+	r.probeUpstreams()
 
 	delta := statsDelta{users: map[string][2]int64{}, inbounds: map[string][2]int64{}}
 	statsErr := error(nil)
@@ -333,6 +353,30 @@ func (r *trafficReporter) tick(now time.Time) error {
 		r.clearLastErr()
 	}
 	return nil
+}
+
+// probeUpstreams probes every distinct upstream of the last
+// applied config (0.1.18) and stores the results for the health
+// block and the next render. No upstreams, or no applied config
+// yet, means nothing to probe. It never returns an error and
+// never fails the tick.
+func (r *trafficReporter) probeUpstreams() {
+	if r.applier == nil {
+		return
+	}
+	ups := r.applier.distinctUpstreams()
+	if len(ups) == 0 {
+		return
+	}
+	probe := r.probeUpstream
+	if probe == nil {
+		probe = probeUpstream
+	}
+	results := make([]upstreamCap, 0, len(ups))
+	for _, u := range ups {
+		results = append(results, probe(u))
+	}
+	r.applier.capsStore().Set(results)
 }
 
 // buildReport assembles one window from a delta and the last applied
@@ -478,6 +522,10 @@ func (r *trafficReporter) buildHealth() trafficHealth {
 	// enumerates the interfaces fresh on every report).
 	if r.detectIPv6 != nil {
 		health.IPv6 = r.detectIPv6()
+	}
+	// 0.1.18: probed upstream capabilities (empty = no key).
+	if r.applier != nil {
+		health.UpstreamCaps = r.applier.capsSnapshot()
 	}
 	// Slice ⑧ (0.1.15): watchdog state rides the same health
 	// block (panel 1.4.75 shows it and sends the Telegram for

@@ -167,11 +167,23 @@ func singboxTLS(domain, crt, key string, alpn []string) map[string]any {
 //     byte-identical to before. The
 //     socks outbound sends the target domain to the proxy (ATYP
 //     0x03) instead of resolving it locally — verified live against
-//     sing-box 1.14.4, see agent-020-changes.md. UDP goes through
-//     the same outbound; sandbox loopback UDP cannot be tested
-//     locally, so UDP end-to-end is left for real-device
-//     verification.
-func renderSingboxConfig(doc *nodeConfig, certsDir string) (configJSON []byte, sha string, skippedTags []string, needsCertTags []string, err error) {
+//     sing-box 1.14.4, see agent-020-changes.md.
+//   - egress IP versions + UDP relay (agent 0.1.18, panel
+//     1.4.99): each upstream inbound's TCP goes to its upstream
+//     socks outbound and its UDP to the local relay outbound
+//     ("upstream-relay[-<tag>]", 127.0.0.1:<relay-port>); the
+//     IP-version block rules (ip_version 4/6 -> block) sit BEFORE
+//     the upstream rules and only ever block — an upstream
+//     inbound never routes to direct, in any mode or failure.
+//     The old-panel fallback no longer uses route.final =
+//     "upstream": it renders explicit per-inbound TCP/UDP rules
+//     (final stays "direct"), so a UDP rule can point at the
+//     relay without catching direct inbounds' UDP. The version
+//     rules need the egress ctx (probe results + relay ports);
+//     without a ctx an upstream inbound fails the render
+//     (fail closed). Inbounds without an upstream render
+//     byte-identical to before.
+func renderSingboxConfig(doc *nodeConfig, certsDir string, egress ...egressCtx) (configJSON []byte, sha string, skippedTags []string, needsCertTags []string, err error) {
 	if doc.Upstream != nil {
 		if err := doc.Upstream.validate(); err != nil {
 			return nil, "", nil, nil, fmt.Errorf("upstream: %w", err)
@@ -288,40 +300,82 @@ func renderSingboxConfig(doc *nodeConfig, certsDir string) (configJSON []byte, s
 		// inbounds get a route rule to the node-level "upstream"
 		// outbound, custom inbounds a rule to their own
 		// "upstream-<tag>" outbound, final stays "direct" for the
-		// rest. Old panel (mode never sent): final points at
-		// upstream, the 0.1.10/0.1.11 behaviour. With no upstream
-		// anywhere the plan is empty and the config is
-		// byte-identical to before.
+		// rest. Old panel (mode never sent): explicit per-inbound
+		// TCP/UDP rules to the node upstream (final stays
+		// "direct"), the 0.1.10/0.1.11 behaviour with the UDP leg
+		// split to the relay. With no upstream anywhere the plan
+		// is empty and the config is byte-identical to before.
+		//
+		// 0.1.18: the egress plan (egress.go) splits each
+		// upstream inbound's TCP (to its upstream socks outbound)
+		// from its UDP (to the local relay outbound), and puts
+		// IP-version block rules (ip_version -> block) ahead of
+		// both. The block rules only ever block: no rule here
+		// routes an upstream inbound to direct, in any mode or
+		// failure.
 		renderedTags := make([]string, 0, len(inbounds))
 		for _, ib := range inbounds {
 			renderedTags = append(renderedTags, ib.Tag)
 		}
-		upRules, upOutbounds, upFallback, err := upstreamOutboundsForRendered(doc, renderedTags)
+		plan, upOutbounds, upFallback, err := egressPlan(doc, renderedTags, firstEgressCtx(egress))
 		if err != nil {
 			return nil, "", nil, nil, fmt.Errorf("upstream: %w", err)
 		}
-		upTags := make([]string, 0, len(upOutbounds))
-		for tag := range upOutbounds {
-			upTags = append(upTags, tag)
+		upTags := make([]string, 0)
+		seenUp := map[string]bool{}
+		for _, r := range plan {
+			if !seenUp[r.OutboundTag] {
+				seenUp[r.OutboundTag] = true
+				upTags = append(upTags, r.OutboundTag)
+			}
 		}
 		sort.Strings(upTags)
 		for _, tag := range upTags {
 			outbounds = append(outbounds, renderSingboxUpstreamOutboundTag(upOutbounds[tag], tag))
 		}
-		if len(upRules) > 0 {
-			sbRules := make([]any, 0, len(upRules))
-			for _, tag := range upTags {
-				tags, ok := upRules[tag]
-				if !ok {
-					continue
-				}
-				sort.Strings(tags)
-				sbRules = append(sbRules, map[string]any{"inbound": tags, "outbound": tag})
+		relayTags := map[string]int{}
+		for _, r := range plan {
+			relayTags[r.RelayTag] = r.RelayPort
+		}
+		sortedRelayTags := make([]string, 0, len(relayTags))
+		for tag := range relayTags {
+			sortedRelayTags = append(sortedRelayTags, tag)
+		}
+		sort.Strings(sortedRelayTags)
+		for _, tag := range sortedRelayTags {
+			outbounds = append(outbounds, renderSingboxUpstreamOutboundTag(&configUpstream{Host: "127.0.0.1", Port: relayTags[tag]}, tag))
+		}
+		sbRules := []any{}
+		// Version block rules first (grouped by blocked version).
+		for _, g := range egressBlockGroups(plan, renderedTags) {
+			if g.BlockV6 {
+				sbRules = append(sbRules, map[string]any{"inbound": g.Tags, "ip_version": 6, "outbound": "block"})
 			}
-			route["rules"] = sbRules
+			if g.BlockV4 {
+				sbRules = append(sbRules, map[string]any{"inbound": g.Tags, "ip_version": 4, "outbound": "block"})
+			}
 		}
 		if upFallback {
-			route["final"] = "upstream"
+			// Whole node via the node upstream: explicit rules
+			// over all rendered tags (final stays "direct").
+			tags := append([]string{}, renderedTags...)
+			sort.Strings(tags)
+			sbRules = append(sbRules, map[string]any{"inbound": tags, "network": "tcp", "outbound": "upstream"})
+			sbRules = append(sbRules, map[string]any{"inbound": tags, "network": "udp", "outbound": "upstream-relay"})
+		} else {
+			byOutbound := map[string][]string{}
+			for tag, r := range plan {
+				byOutbound[r.OutboundTag] = append(byOutbound[r.OutboundTag], tag)
+			}
+			for _, tag := range upTags {
+				tags := byOutbound[tag]
+				sort.Strings(tags)
+				sbRules = append(sbRules, map[string]any{"inbound": tags, "network": "tcp", "outbound": tag})
+				sbRules = append(sbRules, map[string]any{"inbound": tags, "network": "udp", "outbound": relayTagFor(tag)})
+			}
+		}
+		if len(sbRules) > 0 {
+			route["rules"] = sbRules
 		}
 	}
 
