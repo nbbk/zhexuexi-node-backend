@@ -234,7 +234,7 @@ func TestRenderXrayTLSInbound(t *testing.T) {
 		},
 		Users: testRealityDoc().Users,
 	}
-	data, _, _, needsCert, err := renderXrayConfig(doc, 10085, certsDir)
+	data, _, _, needsCert, err := renderXrayConfig(doc, 10085, certsDir, "")
 	if err != nil {
 		t.Fatalf("renderXrayConfig: %v", err)
 	}
@@ -269,7 +269,7 @@ func TestRenderXrayTLSInbound(t *testing.T) {
 	}
 
 	// No certificate on disk: skipped, not rendered, not an error.
-	data, _, _, needsCert, err = renderXrayConfig(doc, 10085, filepath.Join(dir, "no-certs"))
+	data, _, _, needsCert, err = renderXrayConfig(doc, 10085, filepath.Join(dir, "no-certs"), "")
 	if err != nil {
 		t.Fatalf("renderXrayConfig without certs: %v", err)
 	}
@@ -298,7 +298,7 @@ func TestRenderTrojanInbound(t *testing.T) {
 		},
 		Users: testRealityDoc().Users,
 	}
-	data, _, _, needsCert, err := renderXrayConfig(doc, 10085, certsDir)
+	data, _, _, needsCert, err := renderXrayConfig(doc, 10085, certsDir, "")
 	if err != nil {
 		t.Fatalf("renderXrayConfig: %v", err)
 	}
@@ -340,7 +340,7 @@ func TestRenderTrojanInbound(t *testing.T) {
 	}
 
 	// No certificate on disk: needsCert skip.
-	_, _, _, needsCert, err = renderXrayConfig(doc, 10085, filepath.Join(dir, "no-certs"))
+	_, _, _, needsCert, err = renderXrayConfig(doc, 10085, filepath.Join(dir, "no-certs"), "")
 	if err != nil {
 		t.Fatalf("renderXrayConfig without certs: %v", err)
 	}
@@ -350,7 +350,7 @@ func TestRenderTrojanInbound(t *testing.T) {
 
 	// Non-TLS Trojan is skipped (plain, no camouflage).
 	doc.Inbounds[0].Security = "none"
-	data, _, skipped, _, err := renderXrayConfig(doc, 10085, certsDir)
+	data, _, skipped, _, err := renderXrayConfig(doc, 10085, certsDir, "")
 	if err != nil {
 		t.Fatalf("renderXrayConfig: %v", err)
 	}

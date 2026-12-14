@@ -14,11 +14,14 @@ import (
 // (capped at logPiggybackMaxLines per core, panel 1.4.75 stores it
 // for the node-page log viewer).
 //
-// Only error-level lines ever enter the buffer. Xray's access log is
-// not rendered to stdout at all (the rendered config sets only
-// "loglevel": "warning"), and sing-box writes no access log — but
-// the filter is the backstop: an access-log line carries user IPs
-// and UUIDs and must never reach the panel through this channel.
+// Only error-level lines ever enter the buffer. Xray's access log
+// goes to a file the agent reads itself (0.1.20, log.access),
+// never to stdout, and sing-box's INFO connection lines are
+// consumed by the connection collector without being forwarded
+// (see connections.go) — but the filter is the backstop: an
+// access-log line carries user IPs and UUIDs and must never reach
+// the panel through this channel. Connection sources ride only
+// the report's `connections` field, never health.logs.
 const (
 	// logBufferMaxLines is the ring buffer size per core.
 	logBufferMaxLines = 200
@@ -85,10 +88,25 @@ func isErrorLogLine(line string) bool {
 // existing journald behaviour) and keeps only error-level lines in
 // the core's ring buffer. Writes from exec pipes can split a line
 // across calls, so partial lines are held until the newline arrives.
+// stdout and stderr share one writer and exec copies them from two
+// goroutines, so Write is mutex-guarded.
+//
+// For sing-box (0.1.20) suppressInfo is set: the core runs at log
+// level info for connection-source collection, and INFO lines are
+// fed to onLine (the connection parser) instead of being forwarded
+// to the agent log / journald — forwarding them would flood the
+// journal and land source IPs in it. WARN/ERROR lines forward as
+// before (line-buffered in this mode). The Xray writer keeps the
+// original byte-for-byte tee.
 type coreLogWriter struct {
 	out     io.Writer
 	buf     *ringLog
 	pending []byte
+
+	suppressInfo bool
+	onLine       func(line string) // ANSI-stripped line, sing-box only
+
+	mu sync.Mutex
 }
 
 func newCoreLogWriter(out io.Writer, buf *ringLog) *coreLogWriter {
@@ -96,18 +114,45 @@ func newCoreLogWriter(out io.Writer, buf *ringLog) *coreLogWriter {
 }
 
 func (w *coreLogWriter) Write(p []byte) (int, error) {
-	n, err := w.out.Write(p)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.suppressInfo {
+		n, err := w.out.Write(p)
+		w.pending = append(w.pending, p...)
+		for {
+			i := bytes.IndexByte(w.pending, '\n')
+			if i < 0 {
+				break
+			}
+			line := strings.TrimRight(string(w.pending[:i]), "\r")
+			w.pending = append([]byte{}, w.pending[i+1:]...)
+			if isErrorLogLine(line) {
+				w.buf.Add(line)
+			}
+		}
+		return n, err
+	}
 	w.pending = append(w.pending, p...)
 	for {
 		i := bytes.IndexByte(w.pending, '\n')
 		if i < 0 {
 			break
 		}
-		line := strings.TrimRight(string(w.pending[:i]), "\r")
+		raw := strings.TrimRight(string(w.pending[:i]), "\r")
 		w.pending = append([]byte{}, w.pending[i+1:]...)
+		line := stripANSI(raw)
+		if isSingboxInfoLine(line) {
+			if w.onLine != nil {
+				w.onLine(line)
+			}
+			continue // never forwarded, never buffered
+		}
 		if isErrorLogLine(line) {
 			w.buf.Add(line)
 		}
+		// Forward the original line (colour codes included, as
+		// before) for WARN/ERROR and anything else.
+		_, _ = io.WriteString(w.out, raw+"\n")
 	}
-	return n, err
+	return len(p), nil
 }

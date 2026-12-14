@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -308,6 +309,27 @@ func (a *configApplier) applyIfCapsChanged() error {
 		return fmt.Errorf("re-apply after upstream capability change: %w", err)
 	}
 	return nil
+}
+
+// inboundProtocols returns tag -> protocol (lowercase) from the
+// last config handed to apply (0.1.20): Xray access lines carry
+// only the inbound tag, so connection rows resolve their
+// protocol here. A tag missing from the map resolves to "",
+// which the panel accepts.
+func (a *configApplier) inboundProtocols() map[string]string {
+	a.mu.Lock()
+	doc := a.lastDoc
+	a.mu.Unlock()
+	if doc == nil {
+		return nil
+	}
+	out := make(map[string]string, len(doc.Inbounds))
+	for _, in := range doc.Inbounds {
+		if in.InboundTag != "" {
+			out[in.InboundTag] = strings.ToLower(in.Protocol)
+		}
+	}
+	return out
 }
 
 // watchdogSettings returns the effective watchdog tuning from the
@@ -847,7 +869,19 @@ func (a *configApplier) applyInner(nc *nodeConfig) error {
 		return fmt.Errorf("sync udp relays: %w", err)
 	}
 	egress := a.egressCtxFor(relayPorts)
-	data, sha, skipped, needsCert, err := renderXrayConfig(nc, a.cfg.APIPort, a.certsDir(), egress)
+	// 0.1.20: pre-create the Xray access log so rendering it
+	// into the config can never stop the core from starting.
+	// When creation fails, render without the access key —
+	// Xray runs exactly as before and connection collection
+	// degrades to the sing-box part.
+	accessLogPath := a.cfg.xrayAccessLogPath()
+	if accessLogPath != "" {
+		if err := ensureAccessLogFile(accessLogPath); err != nil {
+			log.Printf("xray access log %s unavailable (%v); connection collection continues without xray rows", accessLogPath, err)
+			accessLogPath = ""
+		}
+	}
+	data, sha, skipped, needsCert, err := renderXrayConfig(nc, a.cfg.APIPort, a.certsDir(), accessLogPath, egress)
 	if err != nil {
 		return fmt.Errorf("render xray config: %w", err)
 	}

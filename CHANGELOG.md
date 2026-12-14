@@ -3,6 +3,33 @@
 版本记录。当前版见 README 顶部的“版本现状”块；安装脚本里的 `VERSION`
 与 `cmd/node-backend/main.go` 的 `Version` 常量是同一版本号的三个落点。
 
+## 0.1.20（2026-12-14）
+
+连接来源统计（配面板 1.4.108）：
+
+- 60 秒流量上报顶层新增可选字段 `connections`：本窗口每用户的连接来源
+  清单 `{user_key, source_ip, protocol, inbound_tag}`，按四元组去重、稳定
+  排序、最多 1000 条，无连接时不发该字段。它是连接来源清单、不是设备
+  数：一台设备换网会出现多个来源，多台设备共用同一出口也只是一个来源；
+  经中转的连接来源为中转机 IP，由面板侧识别标记。
+- sing-box 侧采集：渲染日志级别 warn→info，agent 按连接 id 配对入站 INFO
+  行（来源 IP／协议／入站与用户身份，TCP 与 UDP 形态均收）；INFO 行不再
+  转发到 agent 日志／journald，WARN／ERROR 照常转发，错误环形缓冲与
+  `health.logs` 口径不变，连接来源只进 `connections` 字段。待配对表与
+  聚合集均有界，超时自动清理。
+- Xray 侧采集：渲染 `log.access` 指向 access 日志文件（默认与 spool 同
+  目录的 `xray-access.log`，config.json 的 `xray_access_log_path` 可改，
+  0600）；上报周期增量读取（单次有界，文件超阈值原地截断），解析
+  accepted 且带 email 的行，协议按入站 tag 从下发配置映射。access 文件
+  建不出来或不可读时不渲染该键、连接统计只剩 sing-box 部分，核心与
+  上报不受影响。新增 access 键会改变配置 SHA，升级后首次应用重启一次
+  Xray（sing-box 日志级别变化同理），属预期。
+- shadowsocks 共享密码与 SOCKS 单账号的连接没有用户归属，不纳入统计；
+  其余协议（VLESS／Trojan／Hysteria2／TUIC／AnyTLS 等带用户身份的入站）
+  均统计。采集任何失败只让 `connections` 变空，流量记账与健康上报照常。
+- 发版顺序约束：面板须 ≥1.4.108（已接受 `connections` 字段）。旧面板的
+  严格解码会整单 400 拒绝带该字段的上报。
+
 ## 0.1.19（2026-12-10）
 
 修 0.1.18 的两个真 bug（0.1.18 已发版升机后暴露）：

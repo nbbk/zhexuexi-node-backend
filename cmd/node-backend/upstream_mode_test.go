@@ -147,7 +147,7 @@ func TestUpstreamModeXray(t *testing.T) {
 		doc.Upstream: 18091,
 		&configUpstream{Host: "203.0.113.30", Port: 1080, Username: "cu", Password: "cp"}: 18092,
 	})
-	data, _, _, _, err := renderXrayConfig(doc, 10085, "", ctx)
+	data, _, _, _, err := renderXrayConfig(doc, 10085, "", "", ctx)
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -223,7 +223,7 @@ func TestUpstreamModeXray(t *testing.T) {
 		docDedup.Inbounds[i].UpstreamPassword = "cp"
 	}
 	docDedup.Inbounds[2].UpstreamMode = "direct"
-	dataDedup, _, _, _, err := renderXrayConfig(docDedup, 10085, "", relayCtx(t, false, nil, map[*configUpstream]int{
+	dataDedup, _, _, _, err := renderXrayConfig(docDedup, 10085, "", "", relayCtx(t, false, nil, map[*configUpstream]int{
 		&configUpstream{Host: "203.0.113.30", Port: 1080, Username: "cu", Password: "cp"}: 18092,
 	}))
 	if err != nil {
@@ -260,7 +260,7 @@ func TestUpstreamModeXray(t *testing.T) {
 	docBad.Inbounds[1].UpstreamMode = "custom"
 	docBad.Inbounds[1].UpstreamHost = ""
 	docBad.Inbounds[1].UpstreamPort = 1080
-	if _, _, _, _, err := renderXrayConfig(docBad, 10085, ""); err == nil {
+	if _, _, _, _, err := renderXrayConfig(docBad, 10085, "", ""); err == nil {
 		t.Errorf("custom without host: no error, want a render error")
 	}
 }
@@ -280,7 +280,7 @@ func TestValidateXrayConfigUpstreamMode(t *testing.T) {
 	doc.Inbounds[1].UpstreamHost = "203.0.113.30"
 	doc.Inbounds[1].UpstreamPort = 1080
 	doc.Inbounds[2].UpstreamMode = "direct"
-	data, _, _, _, err := renderXrayConfig(doc, 10085, "", relayCtx(t, false, nil, map[*configUpstream]int{
+	data, _, _, _, err := renderXrayConfig(doc, 10085, "", "", relayCtx(t, false, nil, map[*configUpstream]int{
 		doc.Upstream: 18091,
 		&configUpstream{Host: "203.0.113.30", Port: 1080}: 18092,
 	}))

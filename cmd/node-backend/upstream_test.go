@@ -176,7 +176,7 @@ func TestUpstreamDNSPassthrough(t *testing.T) {
 		// for the node upstream). The domain CONNECT below must
 		// still reach the mock: the ::/0 block rule only matches
 		// literal IPv6 destinations, never domains.
-		data, _, _, _, err := renderXrayConfig(doc, 10085, "", relayCtx(t, false, nil, map[*configUpstream]int{doc.Upstream: 18091}))
+		data, _, _, _, err := renderXrayConfig(doc, 10085, "", "", relayCtx(t, false, nil, map[*configUpstream]int{doc.Upstream: 18091}))
 		if err != nil {
 			t.Fatalf("render: %v", err)
 		}

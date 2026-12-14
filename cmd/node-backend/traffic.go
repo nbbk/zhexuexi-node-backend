@@ -32,9 +32,10 @@ import (
 //     The per-inbound totals in `inbounds` come from inbound>>>
 //     counters and are exact; they are the authoritative
 //     per-inbound numbers.
-//   - online[].ips is empty in this slice: Xray stats do not carry
-//     IP addresses, and no data is ever fabricated — the panel
-//     treats an empty list as "unknown".
+//   - online[].ips is empty: stats counters do not carry IP
+//     addresses, and no data is ever fabricated. Connection
+//     sources ride the separate top-level `connections` field
+//     since 0.1.20 (log-based collection, see connections.go).
 // Slice 5: sing-box rows come from the V2Ray API stats service
 // (build plan §9.4): per-inbound counters
 // (inbound>>><tag>>>>traffic>>>uplink/downlink) and per-user
@@ -129,6 +130,14 @@ type trafficReport struct {
 	// strict decoder rejected every report from a node with an
 	// upstream with 400 and the spool grew (0.1.19 fix).
 	UpstreamCaps []upstreamCap `json:"upstream_caps,omitempty"`
+	// Connections is this window's deduplicated connection
+	// sources (0.1.20, panel 1.4.108): {user_key, source_ip,
+	// protocol, inbound_tag} from sing-box INFO pairing + the
+	// Xray access log (see connections.go). It is a source list,
+	// not a device count. Empty sends no key. The panel must be
+	// >= 1.4.108: an older panel's strict decoder rejects the
+	// unknown field and 400s the whole report.
+	Connections []trafficConnectionRow `json:"connections,omitempty"`
 }
 
 // spoolMaxAge is how long an unconfirmed window is kept: older
@@ -219,6 +228,11 @@ type trafficReporter struct {
 	// (0.1.18); production uses probeUpstream, tests override
 	// it with a fake. Nil means the default probe.
 	probeUpstream func(*configUpstream) upstreamCap
+	// accessReader incrementally reads the Xray access log for
+	// connection sources (0.1.20); sing-box sources drain from
+	// the supervisor's aggregator. Either failing only empties
+	// its half of the list.
+	accessReader *xrayAccessReader
 }
 
 // newTrafficReporter builds a reporter. stats may be nil for the
@@ -229,9 +243,10 @@ func newTrafficReporter(cfg *Config, client *http.Client, sup *supervisor, sbSup
 	}
 	return &trafficReporter{
 		cfg: cfg, client: client, stats: stats, sup: sup, sbSup: sbSup, applier: applier,
-		windowStart: time.Now(),
-		wd:          newWatchdog(),
-		detectIPv6:  detectGlobalIPv6,
+		windowStart:  time.Now(),
+		wd:           newWatchdog(),
+		detectIPv6:   detectGlobalIPv6,
+		accessReader: newXrayAccessReader(cfg.xrayAccessLogPath()),
 	}
 }
 
@@ -344,6 +359,11 @@ func (r *trafficReporter) tick(now time.Time) error {
 			})
 		}
 	}
+	// 0.1.20: connection sources for this window (sing-box INFO
+	// pairing drained from the supervisor + Xray access-log
+	// increment). Collection never fails the tick: any failure
+	// only empties its half of the list.
+	rep.Connections = r.collectConnections(users, targets)
 	if err := r.postWithReplay(rep, now); err != nil {
 		r.setLastErr(err)
 		return err
@@ -355,6 +375,25 @@ func (r *trafficReporter) tick(now time.Time) error {
 		r.clearLastErr()
 	}
 	return nil
+}
+
+// collectConnections assembles this window's connection-source
+// rows (0.1.20): sing-box pairs drained from the supervisor plus
+// the Xray access-log increment, mapped to user_keys and
+// deduplicated. It never returns an error.
+func (r *trafficReporter) collectConnections(users map[string]configUser, targets []vlessTarget) []trafficConnectionRow {
+	var raw []rawConnection
+	if r.sbSup != nil {
+		raw = append(raw, r.sbSup.drainConnections()...)
+	}
+	if r.accessReader != nil {
+		raw = append(raw, r.accessReader.readWindow()...)
+	}
+	var protoByTag map[string]string
+	if r.applier != nil {
+		protoByTag = r.applier.inboundProtocols()
+	}
+	return buildConnectionRows(raw, users, targets, protoByTag)
 }
 
 // probeUpstreams probes every distinct upstream of the last

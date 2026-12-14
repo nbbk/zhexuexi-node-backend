@@ -179,7 +179,7 @@ func TestEgressXrayThreeModes(t *testing.T) {
 	// v4: block ::/0 for reality-443, TCP -> upstream, UDP -> relay.
 	doc := base()
 	doc.Inbounds[0].EgressIPVersion = "v4"
-	data, _, _, _, err := renderXrayConfig(doc, 10085, "", ctx)
+	data, _, _, _, err := renderXrayConfig(doc, 10085, "", "", ctx)
 	if err != nil {
 		t.Fatalf("render v4: %v", err)
 	}
@@ -219,7 +219,7 @@ func TestEgressXrayThreeModes(t *testing.T) {
 	// v6: block 0.0.0.0/0, same TCP/UDP split.
 	doc = base()
 	doc.Inbounds[0].EgressIPVersion = "v6"
-	data, _, _, _, err = renderXrayConfig(doc, 10085, "", ctx)
+	data, _, _, _, err = renderXrayConfig(doc, 10085, "", "", ctx)
 	if err != nil {
 		t.Fatalf("render v6: %v", err)
 	}
@@ -241,7 +241,7 @@ func TestEgressXrayThreeModes(t *testing.T) {
 	doc = base()
 	doc.Inbounds[0].EgressIPVersion = "auto"
 	ctxBoth := relayCtx(t, true, []upstreamCap{{Host: "203.0.113.10", Port: 11080, IPv6: true}}, map[*configUpstream]int{nodeUp: 18091})
-	data, _, _, _, err = renderXrayConfig(doc, 10085, "", ctxBoth)
+	data, _, _, _, err = renderXrayConfig(doc, 10085, "", "", ctxBoth)
 	if err != nil {
 		t.Fatalf("render auto+both: %v", err)
 	}
@@ -258,7 +258,7 @@ func TestEgressXrayThreeModes(t *testing.T) {
 
 	// auto unprobed (no caps): v4-only block, like v4.
 	doc = base()
-	data, _, _, _, err = renderXrayConfig(doc, 10085, "", ctx)
+	data, _, _, _, err = renderXrayConfig(doc, 10085, "", "", ctx)
 	if err != nil {
 		t.Fatalf("render auto-unprobed: %v", err)
 	}
@@ -270,7 +270,7 @@ func TestEgressXrayThreeModes(t *testing.T) {
 	// Missing relay port: render error, fail closed.
 	doc = base()
 	doc.Inbounds[0].EgressIPVersion = "v4"
-	if _, _, _, _, err := renderXrayConfig(doc, 10085, "", egressCtx{}); err == nil {
+	if _, _, _, _, err := renderXrayConfig(doc, 10085, "", "", egressCtx{}); err == nil {
 		t.Errorf("render without relay port: no error, want a render error")
 	}
 }
@@ -279,11 +279,11 @@ func TestEgressXrayThreeModes(t *testing.T) {
 // renderers must be byte-identical with and without an egress ctx.
 func TestEgressNoUpstreamByteIdentical(t *testing.T) {
 	doc := testRealityDoc()
-	plain, _, _, _, err := renderXrayConfig(doc, 10085, "")
+	plain, _, _, _, err := renderXrayConfig(doc, 10085, "", "")
 	if err != nil {
 		t.Fatalf("render xray plain: %v", err)
 	}
-	withCtx, _, _, _, err := renderXrayConfig(doc, 10085, "", egressCtx{NodeHasIPv6: true})
+	withCtx, _, _, _, err := renderXrayConfig(doc, 10085, "", "", egressCtx{NodeHasIPv6: true})
 	if err != nil {
 		t.Fatalf("render xray with ctx: %v", err)
 	}
@@ -435,7 +435,7 @@ func TestEgressFallbackPlan(t *testing.T) {
 	// Xray fallback: api + block(::/0, both inbounds) + tcp + udp catch-alls.
 	doc := testRealityDoc()
 	doc.Upstream = nodeUp
-	data, _, _, _, err := renderXrayConfig(doc, 10085, "", ctx)
+	data, _, _, _, err := renderXrayConfig(doc, 10085, "", "", ctx)
 	if err != nil {
 		t.Fatalf("render xray fallback: %v", err)
 	}
@@ -522,7 +522,7 @@ func TestValidateEgressConfigs(t *testing.T) {
 	doc.Inbounds[0].EgressIPVersion = "v4"
 	doc.Inbounds[1].UpstreamMode = "direct"
 	doc.Inbounds[2].UpstreamMode = "direct"
-	data, _, _, _, err := renderXrayConfig(doc, 10085, "", ctx)
+	data, _, _, _, err := renderXrayConfig(doc, 10085, "", "", ctx)
 	if err != nil {
 		t.Fatalf("render xray: %v", err)
 	}

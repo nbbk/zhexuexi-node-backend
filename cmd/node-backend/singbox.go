@@ -380,7 +380,10 @@ func renderSingboxConfig(doc *nodeConfig, certsDir string, egress ...egressCtx) 
 	}
 
 	cfg := singboxConfig{
-		Log: map[string]any{"level": "warn"},
+		// 0.1.20: info level feeds connection-source collection
+		// (the supervisor pairs inbound INFO lines by connection
+		// id and does not forward them to the journal).
+		Log: map[string]any{"level": "info"},
 		Experimental: map[string]any{
 			"v2ray_api": map[string]any{
 				"listen": defaultSingboxV2RayAddr,

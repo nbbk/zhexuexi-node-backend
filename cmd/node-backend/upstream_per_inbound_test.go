@@ -46,7 +46,7 @@ func TestUpstreamPerInboundXray(t *testing.T) {
 	doc.Inbounds[1].Upstream = boolPtr1448(false)
 	doc.Inbounds[2].Upstream = boolPtr1448(false)
 	// 0.1.18: the flagged inbound is auto/unprobed (v4-only).
-	data, _, _, _, err := renderXrayConfig(doc, 10085, "", relayCtx(t, false, nil, map[*configUpstream]int{doc.Upstream: 18091}))
+	data, _, _, _, err := renderXrayConfig(doc, 10085, "", "", relayCtx(t, false, nil, map[*configUpstream]int{doc.Upstream: 18091}))
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -86,7 +86,7 @@ func TestUpstreamPerInboundXray(t *testing.T) {
 	for i := range docOff.Inbounds {
 		docOff.Inbounds[i].Upstream = boolPtr1448(false)
 	}
-	dataOff, _, _, _, err := renderXrayConfig(docOff, 10085, "")
+	dataOff, _, _, _, err := renderXrayConfig(docOff, 10085, "", "")
 	if err != nil {
 		t.Fatalf("render all-off: %v", err)
 	}
@@ -113,7 +113,7 @@ func TestValidateXrayConfigPerInboundUpstream(t *testing.T) {
 	doc.Inbounds[0].Upstream = boolPtr1448(true)
 	doc.Inbounds[1].Upstream = boolPtr1448(false)
 	doc.Inbounds[2].Upstream = boolPtr1448(false)
-	data, _, _, _, err := renderXrayConfig(doc, 10085, "", relayCtx(t, false, nil, map[*configUpstream]int{doc.Upstream: 18091}))
+	data, _, _, _, err := renderXrayConfig(doc, 10085, "", "", relayCtx(t, false, nil, map[*configUpstream]int{doc.Upstream: 18091}))
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}

@@ -170,7 +170,7 @@ func TestVlessTargets(t *testing.T) {
 // whether the render carried users or not.
 func TestUsersAndStructureFromRendered(t *testing.T) {
 	doc := testRealityDoc()
-	data, _, _, _, err := renderXrayConfig(doc, 10085, "")
+	data, _, _, _, err := renderXrayConfig(doc, 10085, "", "")
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -196,7 +196,7 @@ func TestUsersAndStructureFromRendered(t *testing.T) {
 		t.Fatalf("seeded reality-443 identity wrong: %v", byInbound["reality-443"])
 	}
 	noUsers := &nodeConfig{OK: true, NodeID: 1, ConfigVersion: 2, Inbounds: doc.Inbounds}
-	emptyData, _, _, _, err := renderXrayConfig(noUsers, 10085, "")
+	emptyData, _, _, _, err := renderXrayConfig(noUsers, 10085, "", "")
 	if err != nil {
 		t.Fatalf("render without users: %v", err)
 	}
@@ -210,7 +210,7 @@ func TestUsersAndStructureFromRendered(t *testing.T) {
 	// A structural change (port) must change the structure SHA.
 	doc2 := testRealityDoc()
 	doc2.Inbounds[0].Port = 444
-	data2, _, _, _, err := renderXrayConfig(doc2, 10085, "")
+	data2, _, _, _, err := renderXrayConfig(doc2, 10085, "", "")
 	if err != nil {
 		t.Fatalf("render changed doc: %v", err)
 	}
@@ -229,7 +229,7 @@ func TestUsersAndStructureFromRendered(t *testing.T) {
 // the structure SHA — flow is a user-set property, not structure.
 func TestUsersAndStructureFromRenderedFlow(t *testing.T) {
 	doc := testRealityDoc()
-	data, _, _, _, err := renderXrayConfig(doc, 10085, "")
+	data, _, _, _, err := renderXrayConfig(doc, 10085, "", "")
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -250,7 +250,7 @@ func TestUsersAndStructureFromRenderedFlow(t *testing.T) {
 	}
 	noFlowDoc := testRealityDoc()
 	noFlowDoc.Inbounds[0].Flow = ""
-	noFlowData, _, _, _, err := renderXrayConfig(noFlowDoc, 10085, "")
+	noFlowData, _, _, _, err := renderXrayConfig(noFlowDoc, 10085, "", "")
 	if err != nil {
 		t.Fatalf("render without flow: %v", err)
 	}
@@ -352,7 +352,7 @@ func TestApplyUsersOnlyHotPath(t *testing.T) {
 		!strings.Contains(string(after), "99999999-8888-7777-6666-555555555555") {
 		t.Fatalf("xray.json after hot apply lacks the new/rotated user:\n%s", string(after))
 	}
-	want, _, _, _, err := renderXrayConfig(doc3, 10086, "")
+	want, _, _, _, err := renderXrayConfig(doc3, 10086, "", cfg.xrayAccessLogPath())
 	if err != nil {
 		t.Fatalf("render doc3: %v", err)
 	}
@@ -474,7 +474,7 @@ func TestApplyFlowOnlyChangeHotPath(t *testing.T) {
 	if !strings.Contains(string(after), `"flow": "xtls-rprx-vision"`) {
 		t.Fatalf("xray.json after hot apply lacks the vision flow:\n%s", string(after))
 	}
-	want, _, _, _, err := renderXrayConfig(doc3, 10088, "")
+	want, _, _, _, err := renderXrayConfig(doc3, 10088, "", cfg.xrayAccessLogPath())
 	if err != nil {
 		t.Fatalf("render doc3: %v", err)
 	}
@@ -505,7 +505,7 @@ func TestApplyFlowOnDiskConverges(t *testing.T) {
 	defer sup.Stop()
 
 	doc := testRealityDoc()
-	data, _, _, _, err := renderXrayConfig(doc, 10085, "")
+	data, _, _, _, err := renderXrayConfig(doc, 10085, "", cfg.xrayAccessLogPath())
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -549,7 +549,7 @@ func TestApplyIdenticalStartsStoppedXray(t *testing.T) {
 	defer sup.Stop()
 
 	doc := testRealityDoc()
-	data, _, _, _, err := renderXrayConfig(doc, 10085, "")
+	data, _, _, _, err := renderXrayConfig(doc, 10085, "", cfg.xrayAccessLogPath())
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -639,11 +639,6 @@ func TestPull304RestartsStaleDiskResyncsUsers(t *testing.T) {
 
 	// Disk: the v2 render (users A + B-old), as left by the last
 	// full apply before the hot applies.
-	diskDoc := testRealityDoc()
-	diskData, _, _, _, err := renderXrayConfig(diskDoc, 10085, "")
-	if err != nil {
-		t.Fatalf("render disk doc: %v", err)
-	}
 	bin := fakeBinary(t, "sleep 300")
 	dir := t.TempDir()
 	certPEM, keyPEM := genSelfSignedCert(t, "node-1")
@@ -652,6 +647,11 @@ func TestPull304RestartsStaleDiskResyncsUsers(t *testing.T) {
 	cfg.XrayPath = bin
 	cfg.XrayConfigPath = filepath.Join(dir, "xray.json")
 	cfg.APIPort = 10085
+	diskDoc := testRealityDoc()
+	diskData, _, _, _, err := renderXrayConfig(diskDoc, 10085, "", cfg.xrayAccessLogPath())
+	if err != nil {
+		t.Fatalf("render disk doc: %v", err)
+	}
 	if err := os.WriteFile(cfg.XrayConfigPath, diskData, 0o600); err != nil {
 		t.Fatalf("write disk config: %v", err)
 	}

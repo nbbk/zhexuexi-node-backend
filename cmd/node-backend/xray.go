@@ -124,7 +124,7 @@ type xrayConfig struct {
 //     UDP goes through the relay outbound via UDP associate;
 //     sandbox loopback UDP cannot be tested locally, so UDP
 //     end-to-end is left for real-device verification.
-func renderXrayConfig(doc *nodeConfig, apiPort int, certsDir string, egress ...egressCtx) (configJSON []byte, sha string, skippedTags []string, needsCertTags []string, err error) {
+func renderXrayConfig(doc *nodeConfig, apiPort int, certsDir string, accessLogPath string, egress ...egressCtx) (configJSON []byte, sha string, skippedTags []string, needsCertTags []string, err error) {
 	if apiPort <= 0 || apiPort > 65535 {
 		return nil, "", nil, nil, fmt.Errorf("invalid api port %d", apiPort)
 	}
@@ -282,8 +282,19 @@ func renderXrayConfig(doc *nodeConfig, apiPort int, certsDir string, egress ...e
 	}
 	routing := map[string]any{"rules": rules}
 
+	// 0.1.20: log.access feeds connection-source collection
+	// (the reporter reads the file incrementally each tick).
+	// An empty path renders no access key — the apply path
+	// passes "" when the file cannot be created, so a broken
+	// access path never stops the core. Adding the key changes
+	// the config SHA/structure once, so the first apply after
+	// upgrading restarts Xray (expected).
+	logCfg := map[string]any{"loglevel": "warning"}
+	if accessLogPath != "" {
+		logCfg["access"] = accessLogPath
+	}
 	cfg := xrayConfig{
-		Log: map[string]any{"loglevel": "warning"},
+		Log: logCfg,
 		API: map[string]any{
 			"tag":      "api",
 			"services": []string{"HandlerService", "LoggerService", "StatsService"},

@@ -115,7 +115,7 @@ func strMap(t *testing.T, v any) map[string]any {
 // xhttp; hy2 is skipped (sing-box core, later slice). REALITY carries
 // no minClientVer (0.1.2), and Vision flow on clients.
 func TestRenderRealityInbound(t *testing.T) {
-	data, sha, skipped, _, err := renderXrayConfig(testRealityDoc(), 10085, "")
+	data, sha, skipped, _, err := renderXrayConfig(testRealityDoc(), 10085, "", "")
 	if err != nil {
 		t.Fatalf("renderXrayConfig: %v", err)
 	}
@@ -213,7 +213,7 @@ func TestRenderSkipsDisabledAndNonVLESS(t *testing.T) {
 		InboundID: 4, InboundTag: "vmess-443", Protocol: "vmess",
 		Transport: "tcp", Security: "tls", Port: 444, Enabled: true,
 	})
-	data, _, skipped, _, err := renderXrayConfig(doc, 10085, "")
+	data, _, skipped, _, err := renderXrayConfig(doc, 10085, "", "")
 	if err != nil {
 		t.Fatalf("renderXrayConfig: %v", err)
 	}
@@ -245,14 +245,14 @@ func TestRenderErrors(t *testing.T) {
 		SNI: "www.example.com", RealityPrivateKey: "KMI9fIon8C4SCjMV5lydfxlLmiV9aKEvhRi73M2uf38",
 		RealityShortID: "ffffffff", Enabled: true,
 	})
-	if _, _, _, _, err := renderXrayConfig(doc, 10085, ""); err == nil || !strings.Contains(err.Error(), "443") {
+	if _, _, _, _, err := renderXrayConfig(doc, 10085, "", ""); err == nil || !strings.Contains(err.Error(), "443") {
 		t.Fatalf("port conflict should error with the port, got %v", err)
 	}
 
 	// REALITY inbound without a private key.
 	doc = testRealityDoc()
 	doc.Inbounds[0].RealityPrivateKey = ""
-	if _, _, _, _, err := renderXrayConfig(doc, 10085, ""); err == nil || !strings.Contains(err.Error(), "private key") {
+	if _, _, _, _, err := renderXrayConfig(doc, 10085, "", ""); err == nil || !strings.Contains(err.Error(), "private key") {
 		t.Fatalf("missing private key should error, got %v", err)
 	}
 
@@ -264,7 +264,7 @@ func TestRenderErrors(t *testing.T) {
 		Transport: "tcp", Security: "tls", Port: 8443,
 		SNI: "node1.example.com", Flow: "xtls-rprx-vision", Enabled: true,
 	})
-	data, _, _, needsCert, err := renderXrayConfig(doc, 10085, "")
+	data, _, _, needsCert, err := renderXrayConfig(doc, 10085, "", "")
 	if err != nil {
 		t.Fatalf("TLS without certs must skip, not error, got %v", err)
 	}
@@ -279,7 +279,7 @@ func TestRenderErrors(t *testing.T) {
 	}
 
 	// Bad API port.
-	if _, _, _, _, err := renderXrayConfig(testRealityDoc(), 0, ""); err == nil {
+	if _, _, _, _, err := renderXrayConfig(testRealityDoc(), 0, "", ""); err == nil {
 		t.Fatalf("api port 0 should error")
 	}
 }
@@ -312,7 +312,7 @@ func TestValidateXrayConfig(t *testing.T) {
 	if _, err := os.Stat(xrayBin); err != nil {
 		t.Skipf("no xray binary at %s", xrayBin)
 	}
-	data, _, _, _, err := renderXrayConfig(testRealityDoc(), 10085, "")
+	data, _, _, _, err := renderXrayConfig(testRealityDoc(), 10085, "", "")
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -342,7 +342,7 @@ func TestValidateXrayConfig(t *testing.T) {
 func TestRenderListenFromConfig(t *testing.T) {
 	doc := testRealityDoc()
 	doc.Inbounds[0].Listen = "203.0.113.1"
-	data, _, _, _, err := renderXrayConfig(doc, 10085, "")
+	data, _, _, _, err := renderXrayConfig(doc, 10085, "", "")
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -356,7 +356,7 @@ func TestRenderListenFromConfig(t *testing.T) {
 
 	doc = testRealityDoc()
 	doc.Inbounds[0].Listen = "not-an-ip"
-	if _, _, _, _, err := renderXrayConfig(doc, 10085, ""); err == nil {
+	if _, _, _, _, err := renderXrayConfig(doc, 10085, "", ""); err == nil {
 		t.Fatalf("invalid listen address should fail the render")
 	}
 }
@@ -364,7 +364,7 @@ func TestRenderListenFromConfig(t *testing.T) {
 // TestRenderAPIPortFromConfig: the Xray gRPC API port is a parameter,
 // not a literal: render with 10086 and the api inbound moves with it.
 func TestRenderAPIPortFromConfig(t *testing.T) {
-	data, _, _, _, err := renderXrayConfig(testRealityDoc(), 10086, "")
+	data, _, _, _, err := renderXrayConfig(testRealityDoc(), 10086, "", "")
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -462,11 +462,11 @@ func TestApplyConfigRealXray(t *testing.T) {
 // TestRenderDeterministic: same doc renders byte-identical output
 // (restart decisions rely on the SHA).
 func TestRenderDeterministic(t *testing.T) {
-	a, shaA, _, _, err := renderXrayConfig(testRealityDoc(), 10085, "")
+	a, shaA, _, _, err := renderXrayConfig(testRealityDoc(), 10085, "", "")
 	if err != nil {
 		t.Fatalf("render #1: %v", err)
 	}
-	b, shaB, _, _, err := renderXrayConfig(testRealityDoc(), 10085, "")
+	b, shaB, _, _, err := renderXrayConfig(testRealityDoc(), 10085, "", "")
 	if err != nil {
 		t.Fatalf("render #2: %v", err)
 	}
@@ -515,7 +515,7 @@ func testBackupDoc() *nodeConfig {
 // the only difference between them is the method string. A disabled
 // SS inbound renders nothing and listens on nothing.
 func TestRenderShadowsocksInbound(t *testing.T) {
-	data, _, skipped, _, err := renderXrayConfig(testBackupDoc(), 10085, "")
+	data, _, skipped, _, err := renderXrayConfig(testBackupDoc(), 10085, "", "")
 	if err != nil {
 		t.Fatalf("renderXrayConfig: %v", err)
 	}
@@ -558,7 +558,7 @@ func TestRenderShadowsocksInbound(t *testing.T) {
 // TestRenderSocksInbound: SOCKS5 renders as Xray "socks" with
 // password auth and exactly one account (user/pass from the panel).
 func TestRenderSocksInbound(t *testing.T) {
-	data, _, _, _, err := renderXrayConfig(testBackupDoc(), 10085, "")
+	data, _, _, _, err := renderXrayConfig(testBackupDoc(), 10085, "", "")
 	if err != nil {
 		t.Fatalf("renderXrayConfig: %v", err)
 	}
@@ -597,17 +597,17 @@ func TestRenderBackupProtocolErrors(t *testing.T) {
 	}
 	doc := base()
 	doc.Inbounds[0].SSMethod = ""
-	if _, _, _, _, err := renderXrayConfig(doc, 10085, ""); err == nil || !strings.Contains(err.Error(), "method") {
+	if _, _, _, _, err := renderXrayConfig(doc, 10085, "", ""); err == nil || !strings.Contains(err.Error(), "method") {
 		t.Fatalf("SS without method should error, got %v", err)
 	}
 	doc = base()
 	doc.Inbounds[0].SSPassword = ""
-	if _, _, _, _, err := renderXrayConfig(doc, 10085, ""); err == nil || !strings.Contains(err.Error(), "password") {
+	if _, _, _, _, err := renderXrayConfig(doc, 10085, "", ""); err == nil || !strings.Contains(err.Error(), "password") {
 		t.Fatalf("SS without password should error, got %v", err)
 	}
 	doc = base()
 	doc.Inbounds[0].Port = 0
-	if _, _, _, _, err := renderXrayConfig(doc, 10085, ""); err == nil || !strings.Contains(err.Error(), "port") {
+	if _, _, _, _, err := renderXrayConfig(doc, 10085, "", ""); err == nil || !strings.Contains(err.Error(), "port") {
 		t.Fatalf("SS with port 0 should error, got %v", err)
 	}
 	socksDoc := &nodeConfig{OK: true, NodeID: 1, ConfigVersion: 1, Inbounds: []configInbound{
@@ -616,12 +616,12 @@ func TestRenderBackupProtocolErrors(t *testing.T) {
 			SocksUsername: "u", SocksPassword: "p", Enabled: true},
 	}}
 	socksDoc.Inbounds[0].SocksUsername = ""
-	if _, _, _, _, err := renderXrayConfig(socksDoc, 10085, ""); err == nil || !strings.Contains(err.Error(), "username") {
+	if _, _, _, _, err := renderXrayConfig(socksDoc, 10085, "", ""); err == nil || !strings.Contains(err.Error(), "username") {
 		t.Fatalf("SOCKS without username should error, got %v", err)
 	}
 	socksDoc.Inbounds[0].SocksUsername = "u"
 	socksDoc.Inbounds[0].SocksPassword = ""
-	if _, _, _, _, err := renderXrayConfig(socksDoc, 10085, ""); err == nil || !strings.Contains(err.Error(), "password") {
+	if _, _, _, _, err := renderXrayConfig(socksDoc, 10085, "", ""); err == nil || !strings.Contains(err.Error(), "password") {
 		t.Fatalf("SOCKS without password should error, got %v", err)
 	}
 }
@@ -633,19 +633,19 @@ func TestRenderPortConflictWithBackupProtocols(t *testing.T) {
 	// SS on 443, already taken by reality-443.
 	doc := testBackupDoc()
 	doc.Inbounds[3].Port = 443
-	if _, _, _, _, err := renderXrayConfig(doc, 10085, ""); err == nil || !strings.Contains(err.Error(), "443") {
+	if _, _, _, _, err := renderXrayConfig(doc, 10085, "", ""); err == nil || !strings.Contains(err.Error(), "443") {
 		t.Fatalf("SS on 443 should conflict with reality-443, got %v", err)
 	}
 	// SOCKS5 on 8443, already taken by xhttp-443.
 	doc = testBackupDoc()
 	doc.Inbounds[5].Port = 8443
-	if _, _, _, _, err := renderXrayConfig(doc, 10085, ""); err == nil || !strings.Contains(err.Error(), "8443") {
+	if _, _, _, _, err := renderXrayConfig(doc, 10085, "", ""); err == nil || !strings.Contains(err.Error(), "8443") {
 		t.Fatalf("SOCKS on 8443 should conflict with xhttp-443, got %v", err)
 	}
 	// SS2022 and SOCKS5 on the same port.
 	doc = testBackupDoc()
 	doc.Inbounds[5].Port = 8389
-	if _, _, _, _, err := renderXrayConfig(doc, 10085, ""); err == nil || !strings.Contains(err.Error(), "8389") {
+	if _, _, _, _, err := renderXrayConfig(doc, 10085, "", ""); err == nil || !strings.Contains(err.Error(), "8389") {
 		t.Fatalf("SS2022 and SOCKS on the same port should conflict, got %v", err)
 	}
 }
@@ -663,7 +663,7 @@ func TestRenderSkippedUnchanged(t *testing.T) {
 		{InboundID: 4, InboundTag: "trojan-443", Protocol: "trojan", Transport: "tcp", Security: "tls", Port: 446, Enabled: true},
 		{InboundID: 5, InboundTag: "vmess-443", Protocol: "vmess", Transport: "tcp", Security: "none", Port: 447, Enabled: true},
 	}}
-	data, _, skipped, needsCert, err := renderXrayConfig(doc, 10085, "")
+	data, _, skipped, needsCert, err := renderXrayConfig(doc, 10085, "", "")
 	if err != nil {
 		t.Fatalf("renderXrayConfig: %v", err)
 	}
@@ -696,7 +696,7 @@ func TestValidateXrayConfigWithBackupProtocols(t *testing.T) {
 	if _, err := os.Stat(xrayBin); err != nil {
 		t.Skipf("no xray binary at %s", xrayBin)
 	}
-	data, _, _, _, err := renderXrayConfig(testBackupDoc(), 10085, "")
+	data, _, _, _, err := renderXrayConfig(testBackupDoc(), 10085, "", "")
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}
@@ -738,7 +738,7 @@ func findOutbound(t *testing.T, doc map[string]any, tag string) map[string]any {
 // ignored and traffic falls through to the first outbound, direct;
 // verified live, see agent-020-changes.md.)
 func TestRenderUpstreamXray(t *testing.T) {
-	plain, _, _, _, err := renderXrayConfig(testRealityDoc(), 10085, "")
+	plain, _, _, _, err := renderXrayConfig(testRealityDoc(), 10085, "", "")
 	if err != nil {
 		t.Fatalf("render plain: %v", err)
 	}
@@ -748,7 +748,7 @@ func TestRenderUpstreamXray(t *testing.T) {
 	// 0.1.18: the fallback render needs the egress ctx (relay port
 	// for the node upstream); version block + split TCP/UDP below.
 	ctx := relayCtx(t, false, nil, map[*configUpstream]int{doc.Upstream: 18091})
-	data, _, _, _, err := renderXrayConfig(doc, 10085, "", ctx)
+	data, _, _, _, err := renderXrayConfig(doc, 10085, "", "", ctx)
 	if err != nil {
 		t.Fatalf("render upstream: %v", err)
 	}
@@ -807,7 +807,7 @@ func TestRenderUpstreamXray(t *testing.T) {
 	// No authentication: users is omitted, not an empty list.
 	docNoAuth := testRealityDoc()
 	docNoAuth.Upstream = &configUpstream{Host: "203.0.113.10", Port: 11080}
-	dataNoAuth, _, _, _, err := renderXrayConfig(docNoAuth, 10085, "", relayCtx(t, false, nil, map[*configUpstream]int{docNoAuth.Upstream: 18091}))
+	dataNoAuth, _, _, _, err := renderXrayConfig(docNoAuth, 10085, "", "", relayCtx(t, false, nil, map[*configUpstream]int{docNoAuth.Upstream: 18091}))
 	if err != nil {
 		t.Fatalf("render no-auth upstream: %v", err)
 	}
@@ -820,7 +820,7 @@ func TestRenderUpstreamXray(t *testing.T) {
 	// catch-all).
 	docNil := testRealityDoc()
 	docNil.Upstream = nil
-	dataNil, _, _, _, err := renderXrayConfig(docNil, 10085, "")
+	dataNil, _, _, _, err := renderXrayConfig(docNil, 10085, "", "")
 	if err != nil {
 		t.Fatalf("render nil upstream: %v", err)
 	}
@@ -842,7 +842,7 @@ func TestRenderUpstreamXray(t *testing.T) {
 	} {
 		d := testRealityDoc()
 		d.Upstream = bad
-		if _, _, _, _, err := renderXrayConfig(d, 10085, ""); err == nil {
+		if _, _, _, _, err := renderXrayConfig(d, 10085, "", ""); err == nil {
 			t.Errorf("upstream %+v rendered without error", bad)
 		}
 	}
@@ -864,7 +864,7 @@ func TestValidateXrayConfigUpstream(t *testing.T) {
 	}
 	doc := testRealityDoc()
 	doc.Upstream = &configUpstream{Host: "203.0.113.10", Port: 11080, Username: "res-user", Password: "res-pass"}
-	data, _, _, _, err := renderXrayConfig(doc, 10085, "", relayCtx(t, false, nil, map[*configUpstream]int{doc.Upstream: 18091}))
+	data, _, _, _, err := renderXrayConfig(doc, 10085, "", "", relayCtx(t, false, nil, map[*configUpstream]int{doc.Upstream: 18091}))
 	if err != nil {
 		t.Fatalf("render: %v", err)
 	}

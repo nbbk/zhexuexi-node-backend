@@ -44,6 +44,10 @@ type Config struct {
 	// SpoolPath is where unconfirmed traffic windows are queued
 	// (slice 4). Empty = <config-dir>/spool.json.
 	SpoolPath string `json:"spool_path,omitempty"`
+	// XrayAccessLogPath is the Xray access log the agent reads
+	// for connection-source collection (0.1.20). Empty = beside
+	// the spool file (xray-access.log in the spool's directory).
+	XrayAccessLogPath string `json:"xray_access_log_path,omitempty"`
 	// RealmConfigPath is the realm config.toml this agent writes when
 	// the panel hands it a relay config (slice 8, co-located relay
 	// +node). Empty = /etc/realm/config.toml.
@@ -89,12 +93,35 @@ func (c *Config) applyDefaults(configDir string) {
 	if c.SpoolPath == "" {
 		c.SpoolPath = filepath.Join(configDir, "spool.json")
 	}
+	if c.XrayAccessLogPath == "" {
+		c.XrayAccessLogPath = filepath.Join(filepath.Dir(c.SpoolPath), "xray-access.log")
+	}
 	if c.RealmConfigPath == "" {
 		c.RealmConfigPath = defaultRealmConfigPath
 	}
 	if c.RealmBin == "" {
 		c.RealmBin = defaultRealmBin
 	}
+}
+
+// xrayAccessLogPath resolves the Xray access-log path (0.1.20):
+// the configured value, else beside the spool file, else beside
+// the rendered Xray config. "" means no derivable location
+// (collection degrades to sing-box only).
+func (c *Config) xrayAccessLogPath() string {
+	if c == nil {
+		return ""
+	}
+	if c.XrayAccessLogPath != "" {
+		return c.XrayAccessLogPath
+	}
+	if c.SpoolPath != "" {
+		return filepath.Join(filepath.Dir(c.SpoolPath), "xray-access.log")
+	}
+	if c.XrayConfigPath != "" {
+		return filepath.Join(filepath.Dir(c.XrayConfigPath), "xray-access.log")
+	}
+	return ""
 }
 
 // certFilePath returns the client certificate path for a config dir.

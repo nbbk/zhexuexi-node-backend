@@ -39,6 +39,14 @@ type supervisor struct {
 	// item ⑥): startLocked tees stdout/stderr through a writer
 	// that feeds it, and GET /logs + the traffic report read it.
 	logBuf *ringLog
+	// connAgg + connParser collect connection sources from
+	// sing-box INFO lines (0.1.20, see connections.go). Only the
+	// sing-box supervisor has them; Xray collection reads the
+	// access-log file instead. They live across core restarts so
+	// a restart inside a report window loses nothing already
+	// paired; half-pairs are reset on each start.
+	connAgg    *connAggregator
+	connParser *singboxConnParser
 	// watching reports whether a watch loop is alive. Start() must
 	// not spawn a second watch loop while one is alive (e.g. while
 	// it is backing off after quick exits): the live loop owns
@@ -66,7 +74,7 @@ func newSupervisor(xrayPath, configPath string) *supervisor {
 // the child is launched as <binaryPath> <argv...>. Xray and sing-box
 // both take "run -c <config>".
 func newCoreSupervisor(name, binaryPath, configPath string, argv ...string) *supervisor {
-	return &supervisor{
+	s := &supervisor{
 		name:            name,
 		binaryPath:      binaryPath,
 		configPath:      configPath,
@@ -76,6 +84,21 @@ func newCoreSupervisor(name, binaryPath, configPath string, argv ...string) *sup
 		backoffDelay:    60 * time.Second,
 		logBuf:          newRingLog(),
 	}
+	if name == "sing-box" {
+		s.connAgg = newConnAggregator()
+		s.connParser = newSingboxConnParser()
+	}
+	return s
+}
+
+// drainConnections returns the sing-box connection sources
+// collected since the last drain (0.1.20). Non-sing-box
+// supervisors return nil.
+func (s *supervisor) drainConnections() []rawConnection {
+	if s == nil || s.connAgg == nil {
+		return nil
+	}
+	return s.connAgg.drain()
 }
 
 // Start launches the core once and starts the watch loop. A second call is
@@ -111,8 +134,21 @@ func (s *supervisor) startLocked() error {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// Tee stdout/stderr to the agent log and to this core's error
 	// ring buffer (0.1.15, goal-9 item ⑥); only error-level lines
-	// are kept, access logs never enter the buffer.
+	// are kept, access logs never enter the buffer. Sing-box
+	// (0.1.20) additionally suppresses INFO forwarding and feeds
+	// INFO lines to the connection parser; half-pairs from the
+	// previous process are dropped first.
 	w := newCoreLogWriter(log.Writer(), s.logBuf)
+	if s.connParser != nil {
+		s.connParser.reset()
+		w.suppressInfo = true
+		agg, parser := s.connAgg, s.connParser
+		w.onLine = func(line string) {
+			if rc, ok := parser.feed(line); ok {
+				agg.add(rc)
+			}
+		}
+	}
 	cmd.Stdout = w
 	cmd.Stderr = w
 	if err := cmd.Start(); err != nil {

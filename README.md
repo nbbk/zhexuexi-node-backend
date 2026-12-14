@@ -3,7 +3,7 @@
 轻量节点后端 agent：跑在落地机（节点机）上的静态 Go 二进制。面板是唯一的
 事实来源；agent 只做拉取（每 60 秒向面板拉一次配置），不做面板推送。
 
-当前版 **v0.1.19**。本仓库同时装 agent、Xray-core v26.11.9 与 sing-box 1.14.4
+当前版 **v0.1.20**。本仓库同时装 agent、Xray-core v26.11.9 与 sing-box 1.14.4
 （自编译版，带 V2Ray API）。agent 监管 Xray（主核心）与 sing-box（第二核心）
 两个子进程，协议在节点机上终止、流量在节点机上按人计量。
 
@@ -13,16 +13,17 @@
 > 地方，都是因为改动要走面板下发才生效——直接改节点机上的生成文件没有用，
 > 下次拉配置会被覆盖掉。
 >
-> **版本现状：** 本文档以 agent **0.1.19** 为准。代码里的版本号常量在
-> `cmd/node-backend/main.go:20`（`Version = "0.1.19"`），安装脚本里的
-> `VERSION="0.1.19"`。0.1.18 新增上游出口控制：面板下发 `egress_ip_version`
->（auto/v4/v6）后 agent 按档位渲染 Xray 与 sing-box 的 IP 版本路由（不合版本
-> 的目标拦掉、绝不回落直连）；健康检查每轮探测各上游的 IPv6 与 UDP 能力，随
-> 60 秒上报以 `upstream_caps`（上报顶层）发给面板；agent 本机起 UDP SOCKS 中继（只绑
-> 127.0.0.1），把上游回的回环/未指定/内网中继地址改写成上游公网 IP 再交给核心。
-> 0.1.19 修两处：`upstream_caps` 从 health 挪到上报顶层（0.1.19 嵌在 health 里，
-> 面板严格解码整单 400、上报失败、spool 涨、节点标离线）；v6 探测改成 TLS 握手
-> 验证数据面（CONNECT 成功但发数据就被 reset 的上游不再误判有 v6）。
+> **版本现状：** 本文档以 agent **0.1.20** 为准。代码里的版本号常量在
+> `cmd/node-backend/main.go:20`（`Version = "0.1.20"`），安装脚本里的
+> `VERSION="0.1.20"`。0.1.20 新增连接来源统计：60 秒上报顶层加
+> `connections`（每用户本窗口的连接来源 IP／协议／入站，去重后上报；是连接
+> 来源清单、不是设备数），sing-box 侧由 INFO 日志按连接 id 配对采集（INFO
+> 行不再转发到 journald），Xray 侧增量读 access 日志文件（默认与 spool 同
+> 目录的 `xray-access.log`，`xray_access_log_path` 可改）；无用户归属的
+> shadowsocks／SOCKS 连接不统计。**须面板 ≥1.4.108**：旧面板严格解码会整单
+> 400 拒绝带 `connections` 的上报。0.1.18 新增上游出口控制（入站 IP 版本
+> 路由失败闭合、`upstream_caps` 能力探测、UDP 本地 SOCKS 中继），0.1.19 修
+> `upstream_caps` 位置与 v6 探测假阳性，细节见 CHANGELOG.md。
 > 0.1.17 的 Flow 单改热更新（见 CHANGELOG.md）仍在。
 > 历史说明：上游 SOCKS5 功能是在 **0.1.10** 引入的，
 > 第 9 章标题旁标注了这个历史引入版本；除此之外本文档不以 0.1.10 称当前版。
@@ -70,7 +71,7 @@ IP。凡是写着“填你自己的值”的地方，留空位给你填自己的
    生成，本文只讲节点侧怎么确认订阅能拿到节点——见第 7 章）。
 5. 客户端连节点测一次，再测一次直连与中转（如有），两条都留着，互为备份。
 
-**看到什么算好：** 面板里节点显示在线、agent 版本是 0.1.19、Xray 与
+**看到什么算好：** 面板里节点显示在线、agent 版本是 0.1.20、Xray 与
 sing-box 的版本与重启次数有数字；节点机上 `curl 127.0.0.1:18081/health`
 返回 `"ok":true`（见第 6 章）；客户端导入订阅后节点列表不为空，选一个
 节点能连上、能打开网页。
@@ -145,19 +146,19 @@ sing-box 的版本与重启次数有数字；节点机上 `curl 127.0.0.1:18081/
    NODE_ID=1 ./install-node-backend.sh
    ```
    `--insecure`：跳过面板证书校验，**仅开发期用**，正式节点不要加。
-3. **等脚本跑完，看最后一行。** 看到 `done: node-backend 0.1.19 installed
+3. **等脚本跑完，看最后一行。** 看到 `done: node-backend 0.1.20 installed
    and running` 才算装好。装完只打印 done，不输出节点链接／二维码；
    单条链接和二维码在面板节点页入站卡片上拿，订阅链接在面板订阅页拿。
 4. **核对版本。** 节点机上跑：
    ```bash
    node-backend version
-   # node-backend 0.1.19
+   # node-backend 0.1.20
    systemctl is-active node-backend
    # active
    curl -s 127.0.0.1:18081/health
-   # {"ok":true,"version":"0.1.19", ...}
+   # {"ok":true,"version":"0.1.20", ...}
    ```
-   三处都对才算好（`version` 输出 0.1.19、`is-active` 输出 `active`、
+   三处都对才算好（`version` 输出 0.1.20、`is-active` 输出 `active`、
    `/health` 返回 `"ok":true`）。
 
 **干跑（只打印要做的事，不改系统）：**
@@ -174,7 +175,7 @@ DRY_RUN=1 ./install-node-backend.sh --panel https://example.com:11111 \
 
 1. 前置检查（见下）。
 2. 按架构下载 agent 二进制（优先 GitHub Release
-   `releases/download/v0.1.19/node-backend-<amd64|arm64>`，下不到则改走
+   `releases/download/v0.1.20/node-backend-<amd64|arm64>`，下不到则改走
    源码编译兜底：`git clone` 仓库，缺 Go 时下载 Go 1.22.2 装到
    `/usr/local/go`，`CGO_ENABLED=0 go build`；兜底需要 git，缺了脚本会
    明说并停下）。
@@ -198,8 +199,8 @@ DRY_RUN=1 ./install-node-backend.sh --panel https://example.com:11111 \
   nftables，再缺 iptables，装不上则停下并打印安装命令。
 - 脚本内部下载只用 curl，不加 wget 回退。
 
-**看到什么算好：** 最后一行是 `done: node-backend 0.1.19 installed and
-running`；`node-backend version` 输出 `0.1.19`；`systemctl is-active
+**看到什么算好：** 最后一行是 `done: node-backend 0.1.20 installed and
+running`；`node-backend version` 输出 `0.1.20`；`systemctl is-active
 node-backend` 输出 `active`；面板里这个节点显示在线。
 
 **常见错法：**
@@ -465,6 +466,7 @@ join 向面板发 `POST /api/v1/node-backend/join`，成功后写三个东西（
 | `control_addr` | 回环控制接口监听地址 | `127.0.0.1:18081` | 用默认值 |
 | `api_port` | Xray gRPC API 端口（回环） | `10085` | 用默认值 |
 | `spool_path` | 未确认流量窗口的 spool 文件 | `<config-dir>/spool.json` | 用默认值 |
+| `xray_access_log_path` | Xray access 日志（连接来源采集读它，0.1.20） | spool 同目录的 `xray-access.log` | 用默认值；文件建不出来时连接统计只剩 sing-box 部分，核心照常跑 |
 | `singbox_path` | sing-box 二进制路径 | `/usr/local/bin/sing-box` | 用默认值 |
 | `singbox_config_path` | 渲染出的 sing-box 配置路径 | `<config-dir>/sing-box.json` | 用默认值 |
 | `realm_config_path` | realm 的 config.toml 路径 | `/etc/realm/config.toml` | 用默认值（只在同机有 realm 时用） |
@@ -508,14 +510,14 @@ join 向面板发 `POST /api/v1/node-backend/join`，成功后写三个东西（
 
 **为什么是 60 秒一拉：** agent 不监听面板推送，面板改了配置不会主动通知
 agent；agent 每 60 秒去面板拉一次（`GET /api/v1/node/config`，mTLS 出示
-入网证书，带 `If-None-Match` 与 `X-Node-Backend-Version: 0.1.19`）。60 秒
+入网证书，带 `If-None-Match` 与 `X-Node-Backend-Version: 0.1.20`）。60 秒
 是固定值，不可配。面板改完配置，最多等 60 秒就生效，不用重启 agent。
 
 **子命令：**
 
 ```bash
 node-backend version
-# node-backend 0.1.19
+# node-backend 0.1.20
 
 node-backend join --panel https://example.com:11111 \
   --token join_11111111111111111111111111111111 --node-id 1
@@ -604,7 +606,7 @@ curl -s "127.0.0.1:18081/logs?core=sing-box&n=50"
 段）、原子写盘（0644）、重启 realm 生效。校验不过不写盘、不重启；
 realm 没装在这台机上时直接拒绝，不凭空建 config.toml。
 
-**看到什么算好：** `/health` 返回 `"ok":true`、`"version":"0.1.19"`，
+**看到什么算好：** `/health` 返回 `"ok":true`、`"version":"0.1.20"`，
 `xray_running` 为 `true`；`journalctl` 里最近一次拉取没有报错。
 
 **常见错法：**
@@ -653,6 +655,15 @@ realm 没装在这台机上时直接拒绝，不凭空建 config.toml。
   `health{...}`。`user_key` 是面板的 `kind:id` 形式（配置里的 `user_id`，
   没有时从 email 映射：`u-sub-<id>@node`→`subuser:<id>`，
   `u-merged-<id>@node`→`merged:<id>`）。
+- `connections[{user_key, source_ip, protocol, inbound_tag}]`（0.1.20，须面板
+  ≥1.4.108）：本窗口每用户的连接来源清单，按四元组去重、最多 1000 条、无
+  连接时不发该字段。它是连接来源、不是设备数（一台设备换网会出现多个
+  来源，多台设备共用出口也只是一个来源）；经中转的连接来源是中转机 IP，
+  面板侧识别标记。采集：sing-box INFO 日志按连接 id 配对（INFO 行不进
+  journald、来源 IP 只进这个字段、不进 `health.logs`），Xray 增量读
+  access 日志文件（单次有界、超阈值原地截断）；shadowsocks 共享密码与
+  SOCKS 单账号无用户归属，不统计。采集失败只让该字段变空，流量与健康
+  上报照常。
 
 **本地 spool（断线重放）：** 上报失败（面板 unreachable 或非 2xx）时窗口
 写进 spool 文件（默认 `<config-dir>/spool.json`，0600），下次上报按窗口
@@ -663,7 +674,7 @@ realm 没装在这台机上时直接拒绝，不凭空建 config.toml。
 
 | 字段 | 意思 |
 |---|---|
-| `agent_version` | agent 版本（0.1.19） |
+| `agent_version` | agent 版本（0.1.20） |
 | `xray_version` | Xray 版本（26.11.9） |
 | `xray_running` | 监管器里 Xray 是否在跑 |
 | `xray_restarts` | agent 启动以来监管器重新拉起 Xray 的次数（初次启动不计，agent 重启后从 0 计） |
@@ -1016,7 +1027,7 @@ xhttp-443／hy2-443 全走，SS／Trojan／TUIC／SOCKS5／AnyTLS 也一样）�
    `systemctl enable --now node-backend`）。
    更稳妥的做法是：恢复文件后直接 `systemctl start node-backend`，
    等 60 秒看它拉到配置、面板里节点重新在线。
-3. 核对：`node-backend version` 输出 0.1.19，`/health` 返回
+3. 核对：`node-backend version` 输出 0.1.20，`/health` 返回
    `"ok":true`，面板节点详情里配置版本与之前一致。
 
 **证书丢了怎么办（没有备份时）：**
@@ -1179,7 +1190,7 @@ Telegram）。agent 的责任是每 60 秒准时上报、健康字段写对。
 
 ```
 cmd/node-backend/    agent 源码
-  main.go            子命令分发、版本号常量（Version = "0.1.19"）
+  main.go            子命令分发、版本号常量（Version = "0.1.20"）
   join.go            入网换证（POST /api/v1/node-backend/join）
   client.go          mTLS 客户端与配置拉取（入站／用户／上游／看门狗／跳跃段类型）
   run.go             60 秒轮询、状态文件与配置应用
@@ -1208,7 +1219,7 @@ cmd/node-backend/    agent 源码
                      upstream_per_inbound_test.go、upstream_test.go、
                      relay_test.go）
 node-backend.service systemd 单元（Restart=on-failure，RestartForceExitStatus=42）
-install-node-backend.sh 一键安装脚本（头注释与 VERSION 均为 0.1.19）
+install-node-backend.sh 一键安装脚本（头注释与 VERSION 均为 0.1.20）
 go.mod               module github.com/nbbk/zhexuexi-node-backend, go 1.22.2
                      直接依赖：google.golang.org/grpc v1.64.0、
                      google.golang.org/protobuf v1.34.2
