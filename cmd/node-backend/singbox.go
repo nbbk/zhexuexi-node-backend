@@ -183,6 +183,10 @@ func singboxTLS(domain, crt, key string, alpn []string) map[string]any {
 //     without a ctx an upstream inbound fails the render
 //     (fail closed). Inbounds without an upstream render
 //     byte-identical to before.
+//   - audit interception (agent 0.1.21, see audit.go): the panel's
+//     audit_rules render as the FIRST route rules (domain_suffix /
+//     domain_regex -> block, no inbound restriction), ahead of the
+//     IP-version and upstream rules; empty = byte-identical.
 func renderSingboxConfig(doc *nodeConfig, certsDir string, egress ...egressCtx) (configJSON []byte, sha string, skippedTags []string, needsCertTags []string, err error) {
 	if doc.Upstream != nil {
 		if err := doc.Upstream.validate(); err != nil {
@@ -345,8 +349,13 @@ func renderSingboxConfig(doc *nodeConfig, certsDir string, egress ...egressCtx) 
 		for _, tag := range sortedRelayTags {
 			outbounds = append(outbounds, renderSingboxUpstreamOutboundTag(&configUpstream{Host: "127.0.0.1", Port: relayTags[tag]}, tag))
 		}
-		sbRules := []any{}
-		// Version block rules first (grouped by blocked version).
+		// 0.1.21: audit interception first (audit.go) — before the
+		// IP-version block and upstream rules below, so an audited
+		// domain is blocked on every inbound, upstream inbounds
+		// included. No audit rules = nothing added, and with no
+		// other rules the route stays rules-free as before.
+		sbRules := singboxAuditRules(validAuditRules(doc.AuditRules))
+		// Version block rules next (grouped by blocked version).
 		for _, g := range egressBlockGroups(plan, renderedTags) {
 			if g.BlockV6 {
 				sbRules = append(sbRules, map[string]any{"inbound": g.Tags, "ip_version": 6, "outbound": "block"})

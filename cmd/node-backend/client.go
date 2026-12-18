@@ -306,7 +306,12 @@ type nodeConfig struct {
 	// A per-inbound hop_ports overrides it; empty everywhere
 	// means no hopping. Only HY2/TUIC inbounds get DNAT rules.
 	HopPorts string `json:"hop_ports,omitempty"`
-	Error    string `json:"error"`
+	// AuditRules is the audit interception list (agent 0.1.21):
+	// domain rules blocked on every inbound, rendered first in
+	// both cores' routing (see audit.go). Missing or empty (an
+	// old panel) means no audit interception.
+	AuditRules []configAuditRule `json:"audit_rules,omitempty"`
+	Error      string            `json:"error"`
 }
 
 // pullStatus describes the outcome of one config pull.

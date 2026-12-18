@@ -121,6 +121,10 @@ type xrayConfig struct {
 //     without a ctx an upstream inbound fails the render
 //     (fail closed). Inbounds without an upstream render
 //     byte-identical to before.
+//   - audit interception (agent 0.1.21, see audit.go): the panel's
+//     audit_rules render as the FIRST routing rule (domain suffix /
+//     regexp -> block, no inbound restriction), ahead of the api,
+//     IP-version and upstream rules; empty = byte-identical.
 //     UDP goes through the relay outbound via UDP associate;
 //     sandbox loopback UDP cannot be tested locally, so UDP
 //     end-to-end is left for real-device verification.
@@ -189,9 +193,17 @@ func renderXrayConfig(doc *nodeConfig, apiPort int, certsDir string, accessLogPa
 		map[string]any{"protocol": "freedom", "tag": "direct"},
 		map[string]any{"protocol": "blackhole", "tag": "block"},
 	}
-	rules := []any{
-		map[string]any{"type": "field", "inboundTag": []string{"api"}, "outboundTag": "api"},
+	rules := []any{}
+	// 0.1.21: audit interception first (audit.go) — before the api
+	// rule and, below, before the IP-version block and upstream
+	// rules, so an audited domain is blocked on every inbound,
+	// upstream inbounds included. The api door targets 127.0.0.1
+	// (no domain), so the domain rule can never catch it. No audit
+	// rules = no rule added, byte-identical to before.
+	if audit := xrayAuditRule(validAuditRules(doc.AuditRules)); audit != nil {
+		rules = append(rules, audit)
 	}
+	rules = append(rules, map[string]any{"type": "field", "inboundTag": []string{"api"}, "outboundTag": "api"})
 	{
 		// v1.4.51 / agent 0.1.13: one upstream per inbound. Follow
 		// inbounds go through the node-level "upstream" outbound,
