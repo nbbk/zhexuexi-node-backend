@@ -3,7 +3,7 @@
 轻量节点后端 agent：跑在落地机（节点机）上的静态 Go 二进制。面板是唯一的
 事实来源；agent 只做拉取（每 60 秒向面板拉一次配置），不做面板推送。
 
-当前版 **v0.1.21**。本仓库同时装 agent、Xray-core v26.11.9 与 sing-box 1.14.4
+当前版 **v0.1.22**。本仓库同时装 agent、Xray-core v26.11.9 与 sing-box 1.14.4
 （自编译版，带 V2Ray API）。agent 监管 Xray（主核心）与 sing-box（第二核心）
 两个子进程，协议在节点机上终止、流量在节点机上按人计量。
 
@@ -13,9 +13,17 @@
 > 地方，都是因为改动要走面板下发才生效——直接改节点机上的生成文件没有用，
 > 下次拉配置会被覆盖掉。
 >
-> **版本现状：** 本文档以 agent **0.1.21** 为准。代码里的版本号常量在
-> `cmd/node-backend/main.go:20`（`Version = "0.1.21"`），安装脚本里的
-> `VERSION="0.1.21"`。0.1.21 新增审计拦截：面板下发的 `audit_rules`
+> **版本现状：** 本文档以 agent **0.1.22** 为准。代码里的版本号常量在
+> `cmd/node-backend/main.go:20`（`Version = "0.1.22"`），安装脚本里的
+> `VERSION="0.1.22"`。0.1.22 新增审计命中记录：连接目标域名命中当前
+> 生效的审计规则时，按（用户、规则、域名）聚合计数，随 60 秒流量上报顶层
+> `audit_hits` 上报（无用户身份的连接记未归属；只记命中域名，不记正常
+> 访问，命中域名不进 agent 日志／journald）。**须面板先升 1.4.113** 再升
+> 本版 agent：旧面板严格解码会整单 400 拒绝带 `audit_hits` 的上报。
+> 0.1.22 起一键安装的 Xray-core v26.11.9
+> 改从本仓库 Release 镜像资产下载（与 sing-box 同款，不再直连上游仓库），
+> 下载后按脚本内写死的 SHA-256 校验、校验不过不安装，下载失败明确报错。
+> 0.1.21 新增审计拦截：面板下发的 `audit_rules`
 > （域名后缀／正则）渲染为两核心路由的第一条拦截规则，全部入站生效、优先于
 > 上游出口规则；无规则时渲染与此前一致。0.1.20 新增连接来源统计：60 秒上报顶层加
 > `connections`（每用户本窗口的连接来源 IP／协议／入站，去重后上报；是连接
@@ -73,7 +81,7 @@ IP。凡是写着“填你自己的值”的地方，留空位给你填自己的
    生成，本文只讲节点侧怎么确认订阅能拿到节点——见第 7 章）。
 5. 客户端连节点测一次，再测一次直连与中转（如有），两条都留着，互为备份。
 
-**看到什么算好：** 面板里节点显示在线、agent 版本是 0.1.21、Xray 与
+**看到什么算好：** 面板里节点显示在线、agent 版本是 0.1.22、Xray 与
 sing-box 的版本与重启次数有数字；节点机上 `curl 127.0.0.1:18081/health`
 返回 `"ok":true`（见第 6 章）；客户端导入订阅后节点列表不为空，选一个
 节点能连上、能打开网页。
@@ -148,19 +156,19 @@ sing-box 的版本与重启次数有数字；节点机上 `curl 127.0.0.1:18081/
    NODE_ID=1 ./install-node-backend.sh
    ```
    `--insecure`：跳过面板证书校验，**仅开发期用**，正式节点不要加。
-3. **等脚本跑完，看最后一行。** 看到 `done: node-backend 0.1.21 installed
+3. **等脚本跑完，看最后一行。** 看到 `done: node-backend 0.1.22 installed
    and running` 才算装好。装完只打印 done，不输出节点链接／二维码；
    单条链接和二维码在面板节点页入站卡片上拿，订阅链接在面板订阅页拿。
 4. **核对版本。** 节点机上跑：
    ```bash
    node-backend version
-   # node-backend 0.1.21
+   # node-backend 0.1.22
    systemctl is-active node-backend
    # active
    curl -s 127.0.0.1:18081/health
-   # {"ok":true,"version":"0.1.21", ...}
+   # {"ok":true,"version":"0.1.22", ...}
    ```
-   三处都对才算好（`version` 输出 0.1.21、`is-active` 输出 `active`、
+   三处都对才算好（`version` 输出 0.1.22、`is-active` 输出 `active`、
    `/health` 返回 `"ok":true`）。
 
 **干跑（只打印要做的事，不改系统）：**
@@ -177,14 +185,19 @@ DRY_RUN=1 ./install-node-backend.sh --panel https://example.com:11111 \
 
 1. 前置检查（见下）。
 2. 按架构下载 agent 二进制（优先 GitHub Release
-   `releases/download/v0.1.21/node-backend-<amd64|arm64>`，下不到则改走
+   `releases/download/v0.1.22/node-backend-<amd64|arm64>`，下不到则改走
    源码编译兜底：`git clone` 仓库，缺 Go 时下载 Go 1.22.2 装到
    `/usr/local/go`，`CGO_ENABLED=0 go build`；兜底需要 git，缺了脚本会
    明说并停下）。
-3. 下载 Xray-core v26.11.9 与 sing-box 1.14.4 自编译二进制（资产名
-   `sing-box-1.14.4-with-v2ray-api-<amd64|arm64>`，带 V2Ray API，装到
-   `/usr/local/bin/sing-box`；已装且版本是 1.14.4 就跳过，装完校验版本，
-   自检里再验一次）。
+3. 下载 Xray-core v26.11.9 与 sing-box 1.14.4 自编译二进制。Xray 资产
+   （`Xray-linux-64.zip`／`Xray-linux-arm64-v8a.zip`，上游 Release 原样
+   镜像）与 sing-box 资产（`sing-box-1.14.4-with-v2ray-api-<amd64|arm64>`，
+   带 V2Ray API，装到 `/usr/local/bin/sing-box`）都从本仓库 Release
+   下载，不直连上游仓库；Xray 下载后按脚本内写死的 SHA-256 校验
+   （用系统自带的 `sha256sum`，没有时依次用 `shasum`／`openssl`，
+   三样都没有就报错停下、不安装），校验不过拒绝安装并打印期望与实际
+   哈希，下载失败也明确报错停下。已装且版本对就跳过对应下载，装完
+   校验版本，自检里再验一次。
 4. 装 systemd 单元、建目录、join 入网、启动服务、自检。
 
 **前置依赖（脚本在任何下载／安装之前先检查）：**
@@ -201,8 +214,8 @@ DRY_RUN=1 ./install-node-backend.sh --panel https://example.com:11111 \
   nftables，再缺 iptables，装不上则停下并打印安装命令。
 - 脚本内部下载只用 curl，不加 wget 回退。
 
-**看到什么算好：** 最后一行是 `done: node-backend 0.1.21 installed and
-running`；`node-backend version` 输出 `0.1.21`；`systemctl is-active
+**看到什么算好：** 最后一行是 `done: node-backend 0.1.22 installed and
+running`；`node-backend version` 输出 `0.1.22`；`systemctl is-active
 node-backend` 输出 `active`；面板里这个节点显示在线。
 
 **常见错法：**
@@ -412,6 +425,20 @@ join 向面板发 `POST /api/v1/node-backend/join`，成功后写三个东西（
 不影响其余规则与核心运行。规则变化随配置版本下发，渲染内容变化触发两
 核心重载，60 秒拉取周期内生效，不用重启 agent。
 
+**审计命中记录（0.1.22，须面板 ≥1.4.113 且先升面板）：** 连接的目标
+域名命中当前生效的审计规则时，agent 记一条命中并随 60 秒流量上报顶层
+`audit_hits` 上报：每条 `{user_key, rule_name, domain, count,
+first_seen_at, last_seen_at}`（unix 秒），同一（用户、规则、域名）在
+窗口内合并计数；连接带用户身份时归属该用户，无身份（共用密码／单账号
+入站等）记未归属（`user_key` 为空串）。观测复用既有连接日志链
+（sing-box INFO 入站行、Xray access 日志 accepted 行，被拦连接在两核心
+日志里都留目标行）；只记命中域名，正常访问不记，纯 IP 目标不记，命中
+域名不进 agent 日志／journald 与 `health.logs`。聚合表与单报条数均有
+上限（1024 个不同键／500 条），超限丢新并节流记数（日志不带域名）；
+无命中不发该字段，上报失败命中直接丢弃、不积压重放。规则的生效口径与
+拦截渲染一致（同一校验，坏规则跳过），配置应用成功后命中匹配才跟随
+新规则。
+
 > 💡 **专业建议——协议怎么选。**
 > 默认组合就够大多数场景：**REALITY-443（VLESS＋REALITY）当主力**，
 > 它不用证书、部署最快；有真实域名后再加 **HY2 或 TUIC（二选一，占
@@ -523,14 +550,14 @@ join 向面板发 `POST /api/v1/node-backend/join`，成功后写三个东西（
 
 **为什么是 60 秒一拉：** agent 不监听面板推送，面板改了配置不会主动通知
 agent；agent 每 60 秒去面板拉一次（`GET /api/v1/node/config`，mTLS 出示
-入网证书，带 `If-None-Match` 与 `X-Node-Backend-Version: 0.1.21`）。60 秒
+入网证书，带 `If-None-Match` 与 `X-Node-Backend-Version: 0.1.22`）。60 秒
 是固定值，不可配。面板改完配置，最多等 60 秒就生效，不用重启 agent。
 
 **子命令：**
 
 ```bash
 node-backend version
-# node-backend 0.1.21
+# node-backend 0.1.22
 
 node-backend join --panel https://example.com:11111 \
   --token join_11111111111111111111111111111111 --node-id 1
@@ -619,7 +646,7 @@ curl -s "127.0.0.1:18081/logs?core=sing-box&n=50"
 段）、原子写盘（0644）、重启 realm 生效。校验不过不写盘、不重启；
 realm 没装在这台机上时直接拒绝，不凭空建 config.toml。
 
-**看到什么算好：** `/health` 返回 `"ok":true`、`"version":"0.1.21"`，
+**看到什么算好：** `/health` 返回 `"ok":true`、`"version":"0.1.22"`，
 `xray_running` 为 `true`；`journalctl` 里最近一次拉取没有报错。
 
 **常见错法：**
@@ -681,13 +708,14 @@ realm 没装在这台机上时直接拒绝，不凭空建 config.toml。
 **本地 spool（断线重放）：** 上报失败（面板 unreachable 或非 2xx）时窗口
 写进 spool 文件（默认 `<config-dir>/spool.json`，0600），下次上报按窗口
 顺序重放（面板按窗口去重）；超 24 小时未确认的窗口丢弃并记错误；上报
-成功后清掉已确认窗口，只留未确认的。
+成功后清掉已确认窗口，只留未确认的。例外：`audit_hits` 不进 spool，
+上报失败即丢弃、不积压重放。
 
 **健康字段表（随同一次上报带的 `health` 对象）：**
 
 | 字段 | 意思 |
 |---|---|
-| `agent_version` | agent 版本（0.1.21） |
+| `agent_version` | agent 版本（0.1.22） |
 | `xray_version` | Xray 版本（26.11.9） |
 | `xray_running` | 监管器里 Xray 是否在跑 |
 | `xray_restarts` | agent 启动以来监管器重新拉起 Xray 的次数（初次启动不计，agent 重启后从 0 计） |
@@ -1040,7 +1068,7 @@ xhttp-443／hy2-443 全走，SS／Trojan／TUIC／SOCKS5／AnyTLS 也一样）�
    `systemctl enable --now node-backend`）。
    更稳妥的做法是：恢复文件后直接 `systemctl start node-backend`，
    等 60 秒看它拉到配置、面板里节点重新在线。
-3. 核对：`node-backend version` 输出 0.1.21，`/health` 返回
+3. 核对：`node-backend version` 输出 0.1.22，`/health` 返回
    `"ok":true`，面板节点详情里配置版本与之前一致。
 
 **证书丢了怎么办（没有备份时）：**
@@ -1203,10 +1231,12 @@ Telegram）。agent 的责任是每 60 秒准时上报、健康字段写对。
 
 ```
 cmd/node-backend/    agent 源码
-  main.go            子命令分发、版本号常量（Version = "0.1.21"）
+  main.go            子命令分发、版本号常量（Version = "0.1.22"）
   join.go            入网换证（POST /api/v1/node-backend/join）
   client.go          mTLS 客户端与配置拉取（入站／用户／上游／看门狗／跳跃段／审计规则类型）
   audit.go           审计拦截规则校验与两核心首条拦截规则渲染（0.1.21）
+  audithits.go       审计命中观测、聚合与上报（0.1.22，须面板 1.4.113）
+  connections.go     连接来源采集：sing-box INFO 配对与 Xray access 日志（0.1.20）
   run.go             60 秒轮询、状态文件与配置应用
   config.go          配置读写（0600，原子写）与默认值
   certs.go           入站证书随配置下发、写盘与变更触发
@@ -1231,9 +1261,10 @@ cmd/node-backend/    agent 源码
                      logbuffer_test.go、singbox_test.go、upgrade_test.go、
                      watchdog_test.go、upstream_mode_test.go、
                      upstream_per_inbound_test.go、upstream_test.go、
-                     relay_test.go、audit_test.go）
+                     relay_test.go、audit_test.go、audithits_test.go、
+                     connections_test.go）
 node-backend.service systemd 单元（Restart=on-failure，RestartForceExitStatus=42）
-install-node-backend.sh 一键安装脚本（头注释与 VERSION 均为 0.1.21）
+install-node-backend.sh 一键安装脚本（头注释与 VERSION 均为 0.1.22）
 go.mod               module github.com/nbbk/zhexuexi-node-backend, go 1.22.2
                      直接依赖：google.golang.org/grpc v1.64.0、
                      google.golang.org/protobuf v1.34.2

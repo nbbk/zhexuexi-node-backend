@@ -186,6 +186,17 @@ func (p *singboxConnParser) feed(line string) (rawConnection, bool) {
 	if !ok {
 		return rawConnection{}, false
 	}
+	if !ev.from && ev.identity == "" {
+		// A to-line without a user (no-auth inbound) cannot be
+		// attributed to a connection source and never pairs; it
+		// still parsed above so the audit-hit observer can see
+		// its target as an unattributed hit (0.1.22). Drop any
+		// pending half so it does not linger to the TTL.
+		p.mu.Lock()
+		delete(p.pending, ev.id)
+		p.mu.Unlock()
+		return rawConnection{}, false
+	}
 	now := p.now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -249,6 +260,9 @@ type singboxConnEvent struct {
 	protocol string
 	tag      string
 	identity string
+	// target is the to-line's destination ("host:port"), the
+	// audit-hit observer's input (0.1.22); "" on from-lines.
+	target string
 }
 
 // parseSingboxConnLine parses the two sing-box inbound INFO shapes
@@ -311,14 +325,10 @@ func parseSingboxConnLine(line string) (singboxConnEvent, bool) {
 	case strings.HasPrefix(body, "inbound packet connection from "):
 		ev.from = true
 		return ev.withSource(body[len("inbound packet connection from "):])
-	case strings.HasPrefix(body, "inbound connection to "),
-		strings.HasPrefix(body, "inbound packet connection to "):
-		if ev.identity == "" {
-			// A to-line without a user (e.g. a no-auth inbound)
-			// cannot be attributed; do not pair it.
-			return ev, false
-		}
-		return ev, true
+	case strings.HasPrefix(body, "inbound connection to "):
+		return ev.withTarget(body[len("inbound connection to "):])
+	case strings.HasPrefix(body, "inbound packet connection to "):
+		return ev.withTarget(body[len("inbound packet connection to "):])
 	}
 	return ev, false
 }
@@ -338,6 +348,20 @@ func (ev singboxConnEvent) withSource(addr string) (singboxConnEvent, bool) {
 		return ev, false
 	}
 	ev.sourceIP = host
+	return ev, true
+}
+
+// withTarget fills target from a to-line's "host:port" token (the
+// rest of the line; only the first field counts). A to-line
+// without an identity still parses: connection pairing rejects it
+// in feed, but the audit-hit observer records its target as an
+// unattributed hit when it matches a rule (0.1.22).
+func (ev singboxConnEvent) withTarget(addr string) (singboxConnEvent, bool) {
+	fields := strings.Fields(addr)
+	if len(fields) == 0 {
+		return ev, false
+	}
+	ev.target = fields[0]
 	return ev, true
 }
 
@@ -440,6 +464,11 @@ func parseXrayAccessLine(line string) (rawConnection, bool) {
 type xrayAccessReader struct {
 	path   string
 	offset int64
+	// audit, when set, observes every accepted line's target for
+	// audit hits (0.1.22), including email-less lines the
+	// connection collection skips. The reporter wires it from
+	// the applier's collector each tick.
+	audit *auditHitCollector
 }
 
 // newXrayAccessReader starts at the file's current end: lines
@@ -511,10 +540,17 @@ func (r *xrayAccessReader) readWindow() []rawConnection {
 			if line == "" {
 				continue
 			}
-			if rc, ok := parseXrayAccessLine(line); ok {
-				out = append(out, rc)
-				if len(out) >= connAggMax {
-					break
+			if r.audit != nil {
+				if identity, target, at, ok := parseXrayAccessTarget(line); ok {
+					r.audit.observe(identity, false, target, at)
+				}
+			}
+			// Past connAggMax the connection list stops growing
+			// but the scan continues: audit hits later in the
+			// window still count (their own table is bounded).
+			if len(out) < connAggMax {
+				if rc, ok := parseXrayAccessLine(line); ok {
+					out = append(out, rc)
 				}
 			}
 		}

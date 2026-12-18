@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Install zhexuexi node-backend agent 0.1.21 on a landing (node) machine.
-# Installs the agent + the pinned Xray-core v26.11.9 + sing-box 1.14.4
+# Install zhexuexi node-backend agent 0.1.22 on a landing (node) machine.
+# Installs the agent + the pinned Xray-core v26.11.9 (mirrored in the
+# agent Release, SHA-256 verified) + sing-box 1.14.4
 # (self-built with V2Ray API, slice 11); the agent supervises Xray and
 # sing-box and renders their configs from the panel.
 #
@@ -19,7 +20,7 @@
 # self-check.
 set -euo pipefail
 
-VERSION="0.1.21"
+VERSION="0.1.22"
 XRAY_VERSION="26.11.9"
 SINGBOX_VERSION="1.14.4"
 REPO="nbbk/zhexuexi-node-backend"
@@ -67,11 +68,16 @@ esac
 RELEASE_URL="https://github.com/${REPO}/releases/download/v${VERSION}/${BIN_NAME}-${GOARCH}"
 GO_VERSION="1.22.2"
 # Xray-core release asset per arch (pinned v26.11.9, build plan §2).
+# The upstream zip is mirrored verbatim in the agent v${VERSION} Release
+# (same pattern as sing-box below), so installs never depend on the
+# upstream repository staying available. XRAY_SHA256 is the pinned
+# SHA-256 of the mirrored zip; the download is verified against it
+# before anything is installed.
 case "$GOARCH" in
-  amd64) XRAY_ASSET="Xray-linux-64.zip" ;;
-  arm64) XRAY_ASSET="Xray-linux-arm64-v8a.zip" ;;
+  amd64) XRAY_ASSET="Xray-linux-64.zip"; XRAY_SHA256="b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82" ;;
+  arm64) XRAY_ASSET="Xray-linux-arm64-v8a.zip"; XRAY_SHA256="64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be" ;;
 esac
-XRAY_URL="https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/${XRAY_ASSET}"
+XRAY_URL="https://github.com/${REPO}/releases/download/v${VERSION}/${XRAY_ASSET}"
 # sing-box asset: self-built 1.14.4 with V2Ray API (build plan §9.4),
 # shipped with the agent v${VERSION} Release, not the upstream release.
 SINGBOX_ASSET="sing-box-${SINGBOX_VERSION}-with-v2ray-api-${GOARCH}"
@@ -104,6 +110,25 @@ version_contains() {
   local out
   out="$("$1" version 2>/dev/null)" || return 1
   case "$out" in *"$2"*) return 0 ;; *) return 1 ;; esac
+}
+
+# sha256_of <file>: print the file's SHA-256 (lowercase hex) using
+# whatever the system already has — sha256sum (coreutils, present on
+# effectively every mainstream distro), else shasum, else openssl.
+# No extra dependency is installed for this. Returns 1 when none of
+# the three is available.
+sha256_of() {
+  local out
+  if command -v sha256sum >/dev/null 2>&1; then
+    out="$(sha256sum "$1")" || return 1
+  elif command -v shasum >/dev/null 2>&1; then
+    out="$(shasum -a 256 "$1")" || return 1
+  elif command -v openssl >/dev/null 2>&1; then
+    out="$(openssl dgst -sha256 -r "$1")" || return 1
+  else
+    return 1
+  fi
+  printf '%s\n' "${out%% *}"
 }
 
 if [ "$DRY_RUN" != "1" ] && [ "$(id -u)" -ne 0 ]; then
@@ -280,17 +305,43 @@ else
   install -m 755 "$TMP_BIN" "$BIN_PATH"
 fi
 
-# 1b. Download Xray-core v${XRAY_VERSION} (pinned, build plan §2).
-# Skip when the installed binary already reports this version.
+# 1b. Download Xray-core v${XRAY_VERSION} (pinned, build plan §2) from
+# the agent Release mirror and verify its SHA-256 before installing.
+# Skip when the installed binary already reports this version. A
+# failed download or a checksum mismatch stops the install with an
+# explicit error; nothing unverified is ever installed.
 if [ "$DRY_RUN" = "1" ]; then
-  echo "[dry-run] download Xray-core v${XRAY_VERSION} (${XRAY_ASSET}) -> ${XRAY_PATH}"
+  echo "[dry-run] download Xray-core v${XRAY_VERSION} (${XRAY_ASSET}) from ${XRAY_URL} -> ${XRAY_PATH}"
+  echo "[dry-run] verify Xray-core SHA-256 (${XRAY_SHA256}) before installing"
 else
   if [ -x "$XRAY_PATH" ] && version_contains "$XRAY_PATH" "Xray ${XRAY_VERSION}"; then
     echo "Xray-core v${XRAY_VERSION} already installed, skipping"
   else
     echo "==> downloading Xray-core v${XRAY_VERSION} (${XRAY_ASSET})"
     TMP_XRAY="$(mktemp -d)"
-    curl -fsSL -o "${TMP_XRAY}/xray.zip" "$XRAY_URL"
+    if ! curl -fsSL -o "${TMP_XRAY}/xray.zip" "$XRAY_URL"; then
+      echo "ERROR: Xray-core download failed (${XRAY_URL})." >&2
+      echo "Check network access to github.com and re-run the installer;" >&2
+      echo "Xray-core was NOT installed." >&2
+      rm -rf "$TMP_XRAY"
+      exit 1
+    fi
+    if ! ACTUAL_SHA256="$(sha256_of "${TMP_XRAY}/xray.zip")"; then
+      echo "ERROR: cannot verify the Xray-core download: none of sha256sum / shasum / openssl is available." >&2
+      echo "Install coreutils (e.g. apt-get install -y coreutils) and re-run the installer;" >&2
+      echo "Xray-core was NOT installed." >&2
+      rm -rf "$TMP_XRAY"
+      exit 1
+    fi
+    if [ "$ACTUAL_SHA256" != "$XRAY_SHA256" ]; then
+      echo "ERROR: Xray-core SHA-256 mismatch, refusing to install." >&2
+      echo "  expected: ${XRAY_SHA256}" >&2
+      echo "  actual:   ${ACTUAL_SHA256}" >&2
+      echo "The download is corrupted or was tampered with; re-run the installer." >&2
+      rm -rf "$TMP_XRAY"
+      exit 1
+    fi
+    echo "Xray-core SHA-256 verified: ${ACTUAL_SHA256}"
     (cd "$TMP_XRAY" && unzip -o -q xray.zip xray)
     install -m 755 "${TMP_XRAY}/xray" "$XRAY_PATH"
     rm -rf "$TMP_XRAY"
@@ -303,14 +354,20 @@ fi
 #     Xray above: skip when the installed binary already reports this
 #     version, otherwise download the asset straight to ${SINGBOX_PATH}.
 if [ "$DRY_RUN" = "1" ]; then
-  echo "[dry-run] download sing-box v${SINGBOX_VERSION} (${SINGBOX_ASSET}) -> ${SINGBOX_PATH}"
+  echo "[dry-run] download sing-box v${SINGBOX_VERSION} (${SINGBOX_ASSET}) from ${SINGBOX_URL} -> ${SINGBOX_PATH}"
 else
   if [ -x "$SINGBOX_PATH" ] && version_contains "$SINGBOX_PATH" "${SINGBOX_VERSION}"; then
     echo "sing-box v${SINGBOX_VERSION} already installed, skipping"
   else
     echo "==> downloading sing-box v${SINGBOX_VERSION} (${SINGBOX_ASSET})"
     TMP_SINGBOX="$(mktemp)"
-    curl -fsSL -o "$TMP_SINGBOX" "$SINGBOX_URL"
+    if ! curl -fsSL -o "$TMP_SINGBOX" "$SINGBOX_URL"; then
+      echo "ERROR: sing-box download failed (${SINGBOX_URL})." >&2
+      echo "Check network access to github.com and re-run the installer;" >&2
+      echo "sing-box was NOT installed." >&2
+      rm -f "$TMP_SINGBOX"
+      exit 1
+    fi
     chmod 755 "$TMP_SINGBOX"
     install -m 755 "$TMP_SINGBOX" "$SINGBOX_PATH"
     rm -f "$TMP_SINGBOX"

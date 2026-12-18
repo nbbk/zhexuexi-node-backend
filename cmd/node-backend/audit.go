@@ -97,14 +97,27 @@ func validAuditDomain(p string) bool {
 	return true
 }
 
-// validAuditRules splits the panel's audit rules into the domain
-// suffixes and regexps that may render, in panel order, de-duplicated.
-// Bad rules are skipped and logged (see the file comment); the
-// result is empty for a missing/empty audit_rules, which both
-// renderers treat as "no audit rules, render as before".
-func validAuditRules(rules []configAuditRule) (domains, regexps []string) {
-	seenDomain := map[string]bool{}
-	seenRegexp := map[string]bool{}
+// validatedAuditRule is one audit rule that passed validation:
+// the panel name (hit attribution, 0.1.22), the normalised kind,
+// the normalised pattern (lower-cased suffix for domain, the raw
+// pattern for regexp), and the pre-compiled regexp (regexp kind
+// only).
+type validatedAuditRule struct {
+	name    string
+	kind    string
+	pattern string
+	re      *regexp.Regexp
+}
+
+// validatedAuditRules is the single validation pass behind both
+// the renderers and the hit matcher (0.1.22): panel order,
+// de-duplicated per (kind, pattern) — the first rule with a given
+// pattern stands, later duplicates drop. Bad rules are skipped
+// and logged (see the file comment); the result is empty for a
+// missing/empty audit_rules.
+func validatedAuditRules(rules []configAuditRule) []validatedAuditRule {
+	seen := map[string]bool{}
+	var out []validatedAuditRule
 	for i, r := range rules {
 		if i >= maxAuditRules {
 			logAuditSkip(r, "over the 200-rule limit")
@@ -119,30 +132,54 @@ func validAuditRules(rules []configAuditRule) (domains, regexps []string) {
 			logAuditSkip(r, "pattern over 512 bytes")
 			continue
 		}
-		switch strings.ToLower(strings.TrimSpace(r.Kind)) {
+		kind := strings.ToLower(strings.TrimSpace(r.Kind))
+		switch kind {
 		case "domain":
 			// Normalise: a leading dot or upper case from the
 			// panel means the same suffix in both cores.
-			d := strings.ToLower(strings.TrimPrefix(pattern, "."))
-			if !validAuditDomain(d) {
+			pattern = strings.ToLower(strings.TrimPrefix(pattern, "."))
+			if !validAuditDomain(pattern) {
 				logAuditSkip(r, "invalid domain pattern")
 				continue
 			}
-			if !seenDomain[d] {
-				seenDomain[d] = true
-				domains = append(domains, d)
-			}
 		case "regexp":
-			if _, err := regexp.Compile(pattern); err != nil {
+			re, err := regexp.Compile(pattern)
+			if err != nil {
 				logAuditSkip(r, "regexp does not compile")
 				continue
 			}
-			if !seenRegexp[pattern] {
-				seenRegexp[pattern] = true
-				regexps = append(regexps, pattern)
+			if !seen[kind+"\x00"+pattern] {
+				seen[kind+"\x00"+pattern] = true
+				out = append(out, validatedAuditRule{
+					name: strings.TrimSpace(r.Name), kind: kind, pattern: pattern, re: re,
+				})
 			}
+			continue
 		default:
 			logAuditSkip(r, "unknown kind")
+			continue
+		}
+		if !seen[kind+"\x00"+pattern] {
+			seen[kind+"\x00"+pattern] = true
+			out = append(out, validatedAuditRule{
+				name: strings.TrimSpace(r.Name), kind: kind, pattern: pattern,
+			})
+		}
+	}
+	return out
+}
+
+// validAuditRules splits the panel's audit rules into the domain
+// suffixes and regexps that may render, in panel order, de-duplicated.
+// Bad rules are skipped and logged (see the file comment); the
+// result is empty for a missing/empty audit_rules, which both
+// renderers treat as "no audit rules, render as before".
+func validAuditRules(rules []configAuditRule) (domains, regexps []string) {
+	for _, r := range validatedAuditRules(rules) {
+		if r.kind == "domain" {
+			domains = append(domains, r.pattern)
+		} else {
+			regexps = append(regexps, r.pattern)
 		}
 	}
 	return domains, regexps

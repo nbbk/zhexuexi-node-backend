@@ -138,6 +138,14 @@ type trafficReport struct {
 	// >= 1.4.108: an older panel's strict decoder rejects the
 	// unknown field and 400s the whole report.
 	Connections []trafficConnectionRow `json:"connections,omitempty"`
+	// AuditHits is this window's aggregated audit-rule hits
+	// (0.1.22, panel 1.4.113): {user_key, rule_name, domain,
+	// count, first_seen_at, last_seen_at}, user_key "" when the
+	// connection carried no identity. Empty sends no key. The
+	// panel must be >= 1.4.113 and upgraded BEFORE this agent:
+	// an older panel's strict decoder rejects the unknown field
+	// and 400s the whole report. See audithits.go.
+	AuditHits []trafficAuditHit `json:"audit_hits,omitempty"`
 }
 
 // spoolMaxAge is how long an unconfirmed window is kept: older
@@ -364,6 +372,12 @@ func (r *trafficReporter) tick(now time.Time) error {
 	// increment). Collection never fails the tick: any failure
 	// only empties its half of the list.
 	rep.Connections = r.collectConnections(users, targets)
+	// 0.1.22: audit hits for this window. collectConnections ran
+	// first because its Xray access-log read feeds the collector;
+	// draining here clears the table, so a failed post discards
+	// the hits instead of accumulating them (postWithReplay
+	// strips them from anything it spools).
+	rep.AuditHits = r.collectAuditHits(users, targets)
 	if err := r.postWithReplay(rep, now); err != nil {
 		r.setLastErr(err)
 		return err
@@ -382,6 +396,12 @@ func (r *trafficReporter) tick(now time.Time) error {
 // the Xray access-log increment, mapped to user_keys and
 // deduplicated. It never returns an error.
 func (r *trafficReporter) collectConnections(users map[string]configUser, targets []vlessTarget) []trafficConnectionRow {
+	// Wire the audit-hit collector into the access reader before
+	// its read (0.1.22); idempotent per tick, and it covers
+	// reporters built as struct literals in tests.
+	if r.applier != nil && r.accessReader != nil {
+		r.accessReader.audit = r.applier.auditCollector()
+	}
 	var raw []rawConnection
 	if r.sbSup != nil {
 		raw = append(raw, r.sbSup.drainConnections()...)
@@ -394,6 +414,21 @@ func (r *trafficReporter) collectConnections(users map[string]configUser, target
 		protoByTag = r.applier.inboundProtocols()
 	}
 	return buildConnectionRows(raw, users, targets, protoByTag)
+}
+
+// collectAuditHits drains the collector and merges the raw hits
+// into report rows (0.1.22). No applier/collector (tests) or no
+// hits returns nil, so the field stays absent. It never errors:
+// hit collection must not fail the tick.
+func (r *trafficReporter) collectAuditHits(users map[string]configUser, targets []vlessTarget) []trafficAuditHit {
+	if r.applier == nil {
+		return nil
+	}
+	c := r.applier.auditCollector()
+	if c == nil {
+		return nil
+	}
+	return buildAuditHitRows(c.drainRaw(), users, targets)
 }
 
 // probeUpstreams probes every distinct upstream of the last
@@ -617,6 +652,13 @@ func (r *trafficReporter) postWithReplay(rep trafficReport, now time.Time) error
 		log.Printf("spool unreadable (%v); keeping only the current window", err)
 		pending = nil
 	}
+	// Audit hits are discard-on-failure (0.1.22): a window that
+	// was spooled never replays its hits, and the copies persisted
+	// below carry none. Strip any a spool file may hold (written
+	// by another version) before replay.
+	for i := range pending {
+		pending[i].AuditHits = nil
+	}
 	pending, dropped := pruneSpool(pending, now)
 	if dropped > 0 {
 		log.Printf("spool: dropped %d window(s) older than 24h without confirmation", dropped)
@@ -624,7 +666,9 @@ func (r *trafficReporter) postWithReplay(rep trafficReport, now time.Time) error
 	}
 	for i, w := range pending {
 		if err := postTraffic(r.client, r.cfg.PanelURL, w); err != nil {
-			rest := append(append([]trafficReport{}, pending[i:]...), rep)
+			spooled := rep
+			spooled.AuditHits = nil
+			rest := append(append([]trafficReport{}, pending[i:]...), spooled)
 			if perr := persistSpool(r.cfg.SpoolPath, rest); perr != nil {
 				log.Printf("spool write failed (%v); %d window(s) kept in memory only", perr, len(rest))
 			}
@@ -632,7 +676,9 @@ func (r *trafficReporter) postWithReplay(rep trafficReport, now time.Time) error
 		}
 	}
 	if err := postTraffic(r.client, r.cfg.PanelURL, rep); err != nil {
-		if perr := persistSpool(r.cfg.SpoolPath, []trafficReport{rep}); perr != nil {
+		spooled := rep
+		spooled.AuditHits = nil
+		if perr := persistSpool(r.cfg.SpoolPath, []trafficReport{spooled}); perr != nil {
 			log.Printf("spool write failed (%v); current window kept in memory only", perr)
 		}
 		return fmt.Errorf("post current window failed: %w", err)

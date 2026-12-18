@@ -47,6 +47,11 @@ type supervisor struct {
 	// paired; half-pairs are reset on each start.
 	connAgg    *connAggregator
 	connParser *singboxConnParser
+	// auditHits observes sing-box to-line targets for audit
+	// hits (0.1.22, see audithits.go). The config applier owns
+	// the collector and wires it here; nil (no applier, tests)
+	// means no hit observation and no blocked-ERROR suppression.
+	auditHits *auditHitCollector
 	// watching reports whether a watch loop is alive. Start() must
 	// not spawn a second watch loop while one is alive (e.g. while
 	// it is backing off after quick exits): the live loop owns
@@ -143,9 +148,23 @@ func (s *supervisor) startLocked() error {
 		s.connParser.reset()
 		w.suppressInfo = true
 		agg, parser := s.connAgg, s.connParser
+		hits := s.auditHits
 		w.onLine = func(line string) {
+			if hits != nil && hits.hasRules() {
+				if ev, ok := parseSingboxConnLine(line); ok && !ev.from {
+					hits.observe(ev.identity, true, ev.target, time.Now())
+				}
+			}
 			if rc, ok := parser.feed(line); ok {
 				agg.add(rc)
+			}
+		}
+		if hits != nil {
+			// A blocked connection's ERROR line names the hit
+			// domain; suppress it so the domain never reaches
+			// the journal or health.logs (0.1.22).
+			w.suppressLine = func(line string) bool {
+				return isSingboxBlockedErrorLine(line, hits)
 			}
 		}
 	}

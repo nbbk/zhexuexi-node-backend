@@ -140,6 +140,13 @@ type configApplier struct {
 	// probe round changed something and the config must be
 	// re-rendered (auto mode may have flipped).
 	lastCapsRev int
+	// auditHits is the audit-hit collector (0.1.22): the matcher
+	// swaps to a config's audit_rules only after that config
+	// applies successfully, so hit observation always mirrors
+	// the rules the cores actually block with. Wired into the
+	// sing-box supervisor here; the reporter drains it and
+	// wires it into the Xray access reader.
+	auditHits *auditHitCollector
 	// nodeHasIPv6 reports whether this node has a global IPv6
 	// (0.1.18, for the auto egress mode); nil means the
 	// default detectGlobalIPv6() != "". Tests override it.
@@ -149,7 +156,20 @@ type configApplier struct {
 // newConfigApplier builds an applier for cfg. sbSup may be nil (tests
 // and Xray-only nodes): sing-box is then not managed at all.
 func newConfigApplier(cfg *Config, sup *supervisor, sbSup *supervisor) *configApplier {
-	return &configApplier{cfg: cfg, sup: sup, sbSup: sbSup, wdSettings: defaultWatchdogSettings(), hopRun: defaultHopRunner(), relays: map[string]*udpRelay{}, caps: newUpstreamCapsStore()}
+	a := &configApplier{cfg: cfg, sup: sup, sbSup: sbSup, wdSettings: defaultWatchdogSettings(), hopRun: defaultHopRunner(), relays: map[string]*udpRelay{}, caps: newUpstreamCapsStore(), auditHits: newAuditHitCollector()}
+	if sbSup != nil {
+		sbSup.auditHits = a.auditHits
+	}
+	return a
+}
+
+// auditCollector returns the audit-hit collector (0.1.22), or nil
+// for an applier built without one (struct-literal tests).
+func (a *configApplier) auditCollector() *auditHitCollector {
+	if a == nil {
+		return nil
+	}
+	return a.auditHits
 }
 
 // capsStore returns the shared probe-result store (0.1.18).
@@ -786,6 +806,14 @@ func (a *configApplier) apply(nc *nodeConfig) error {
 		return err
 	}
 	a.clearError()
+	// Audit hits (0.1.22): the matcher follows the rules only
+	// once they are actually applied to the cores. A failed
+	// apply keeps the previous matcher, mirroring the cores
+	// still running the previous config; an unchanged rule list
+	// is a fingerprint no-op inside setRules.
+	if a.auditHits != nil {
+		a.auditHits.setRules(nc.AuditRules)
+	}
 	// 0.1.18: record the caps revision this apply rendered
 	// with, so applyIfCapsChanged only re-applies on a real
 	// probe change.

@@ -105,6 +105,10 @@ type coreLogWriter struct {
 
 	suppressInfo bool
 	onLine       func(line string) // ANSI-stripped line, sing-box only
+	// suppressLine, when set, drops a non-INFO line entirely
+	// (no forwarding, no ring buffer): the sing-box blocked-
+	// connection ERROR line naming an audit-hit domain (0.1.22).
+	suppressLine func(line string) bool
 
 	mu sync.Mutex
 }
@@ -146,6 +150,9 @@ func (w *coreLogWriter) Write(p []byte) (int, error) {
 				w.onLine(line)
 			}
 			continue // never forwarded, never buffered
+		}
+		if w.suppressLine != nil && w.suppressLine(line) {
+			continue // audit-hit domain: never forwarded, never buffered
 		}
 		if isErrorLogLine(line) {
 			w.buf.Add(line)
